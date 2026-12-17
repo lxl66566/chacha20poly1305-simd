@@ -844,7 +844,7 @@ pub(crate) unsafe fn xor_batch16_seal_bulk(
     len: usize,
     poly: &mut crate::poly1305::ifma::IfmaPoly,
 ) -> (usize, usize) {
-    use crate::poly1305::ifma::{load8, mul_reduce};
+    use crate::poly1305::ifma::{load8, mul_reduce_add};
 
     poly.ensure_stream();
     let (mut h0, mut h1, mut h2) = (poly.h0, poly.h1, poly.h2);
@@ -882,11 +882,11 @@ pub(crate) unsafe fn xor_batch16_seal_bulk(
 
         macro_rules! poly_round {
             () => {{
-                let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
                 let (t0, t1, t2) = load8(pptr, pptr.add(64));
-                h0 = _mm512_add_epi64(g0, t0);
-                h1 = _mm512_add_epi64(g1, t1);
-                h2 = _mm512_add_epi64(g2, t2);
+                let (g0, g1, g2) = mul_reduce_add(h0, h1, h2, r0, r1, r2, s1, s2, t0, t1, t2);
+                h0 = g0;
+                h1 = g1;
+                h2 = g2;
                 pptr = pptr.add(128);
             }};
         }
@@ -1043,7 +1043,7 @@ pub(crate) unsafe fn xor_batch16_open_bulk(
     len: usize,
     poly: &mut crate::poly1305::ifma::IfmaPoly,
 ) -> (usize, usize) {
-    use crate::poly1305::ifma::{load8, mul_reduce};
+    use crate::poly1305::ifma::{load8, mul_reduce_add};
 
     poly.ensure_stream();
     let (mut h0, mut h1, mut h2) = (poly.h0, poly.h1, poly.h2);
@@ -1078,11 +1078,11 @@ pub(crate) unsafe fn xor_batch16_open_bulk(
 
         macro_rules! poly_round {
             () => {{
-                let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
                 let (t0, t1, t2) = load8(pptr, pptr.add(64));
-                h0 = _mm512_add_epi64(g0, t0);
-                h1 = _mm512_add_epi64(g1, t1);
-                h2 = _mm512_add_epi64(g2, t2);
+                let (g0, g1, g2) = mul_reduce_add(h0, h1, h2, r0, r1, r2, s1, s2, t0, t1, t2);
+                h0 = g0;
+                h1 = g1;
+                h2 = g2;
                 pptr = pptr.add(128);
             }};
         }

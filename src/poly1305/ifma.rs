@@ -166,12 +166,35 @@ pub(crate) unsafe fn mul_reduce(
     s1: __m512i,
     s2: __m512i,
 ) -> (__m512i, __m512i, __m512i) {
+    let z = _mm512_setzero_si512();
+    unsafe { mul_reduce_add(h0, h1, h2, r0, r1, r2, s1, s2, z, z, z) }
+}
+
+/// [`mul_reduce`] with the next group's `T = (t0,t1,t2)` limbs folded into
+/// the low accumulators, returning `H · r^8 + T` directly. Starting the low
+/// accumulators at `T` instead of zero removes the zeroed start and the
+/// separate `H += T` adds (six instructions per round).
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn mul_reduce_add(
+    h0: __m512i,
+    h1: __m512i,
+    h2: __m512i,
+    r0: __m512i,
+    r1: __m512i,
+    r2: __m512i,
+    s1: __m512i,
+    s2: __m512i,
+    t0: __m512i,
+    t1: __m512i,
+    t2: __m512i,
+) -> (__m512i, __m512i, __m512i) {
     unsafe {
         let z = _mm512_setzero_si512();
         let m44 = _mm512_set1_epi64(M44 as i64);
         let m42 = _mm512_set1_epi64(M42 as i64);
 
-        let d0lo = _mm512_madd52lo_epu64(z, h0, r0);
+        let d0lo = _mm512_madd52lo_epu64(t0, h0, r0);
         let d0lo = _mm512_madd52lo_epu64(d0lo, h1, s2);
         let d0lo = _mm512_madd52lo_epu64(d0lo, h2, s1);
         let d0hi = _mm512_madd52hi_epu64(z, h0, r0);
@@ -180,7 +203,7 @@ pub(crate) unsafe fn mul_reduce(
         let d0hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d0hi), _mm512_srli_epi64::<44>(d0lo));
         let h0n = _mm512_and_si512(d0lo, m44);
 
-        let d1lo = _mm512_madd52lo_epu64(z, h0, r1);
+        let d1lo = _mm512_madd52lo_epu64(t1, h0, r1);
         let d1lo = _mm512_madd52lo_epu64(d1lo, h1, r0);
         let d1lo = _mm512_madd52lo_epu64(d1lo, h2, s2);
         let d1lo = _mm512_add_epi64(d1lo, d0hi);
@@ -190,7 +213,7 @@ pub(crate) unsafe fn mul_reduce(
         let d1hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d1hi), _mm512_srli_epi64::<44>(d1lo));
         let h1n = _mm512_and_si512(d1lo, m44);
 
-        let d2lo = _mm512_madd52lo_epu64(z, h0, r2);
+        let d2lo = _mm512_madd52lo_epu64(t2, h0, r2);
         let d2lo = _mm512_madd52lo_epu64(d2lo, h1, r1);
         let d2lo = _mm512_madd52lo_epu64(d2lo, h2, r0);
         let d2lo = _mm512_add_epi64(d2lo, d1hi);
@@ -353,11 +376,12 @@ impl IfmaPoly {
                     let mut ptr = blocks.as_ptr();
                     let mut left = blocks.len();
                     while left >= 128 {
-                        let (g0, g1, g2) = mul_reduce(h0, h1, h2, p.0, p.1, p.2, p.3, p.4);
                         let (t0, t1, t2) = load8(ptr, ptr.add(64));
-                        h0 = _mm512_add_epi64(g0, t0);
-                        h1 = _mm512_add_epi64(g1, t1);
-                        h2 = _mm512_add_epi64(g2, t2);
+                        let (g0, g1, g2) =
+                            mul_reduce_add(h0, h1, h2, p.0, p.1, p.2, p.3, p.4, t0, t1, t2);
+                        h0 = g0;
+                        h1 = g1;
+                        h2 = g2;
                         ptr = ptr.add(128);
                         left -= 128;
                     }
@@ -391,7 +415,7 @@ unsafe fn process8(p: &mut IfmaPoly, lo: *const u8, hi: *const u8) {
         let (t0, t1, t2) = load8(lo, hi);
         if p.has_h {
             let (ra, rb, rc) = p.r8_limbs();
-            let (h0, h1, h2) = mul_reduce(
+            let (h0, h1, h2) = mul_reduce_add(
                 p.h0,
                 p.h1,
                 p.h2,
@@ -400,10 +424,13 @@ unsafe fn process8(p: &mut IfmaPoly, lo: *const u8, hi: *const u8) {
                 _mm512_set1_epi64(rc as i64),
                 _mm512_set1_epi64((20 * rb) as i64),
                 _mm512_set1_epi64((20 * rc) as i64),
+                t0,
+                t1,
+                t2,
             );
-            p.h0 = _mm512_add_epi64(h0, t0);
-            p.h1 = _mm512_add_epi64(h1, t1);
-            p.h2 = _mm512_add_epi64(h2, t2);
+            p.h0 = h0;
+            p.h1 = h1;
+            p.h2 = h2;
         } else {
             p.ensure_stream();
             p.h0 = t0;
@@ -583,5 +610,54 @@ mod tests {
     fn t_cross_backend() {
         skip_without_ifma!();
         crate::poly1305::test_common::cross_backend_consistency::<IfmaPoly>();
+    }
+
+    /// Small limbs keep `H · r + T` below the wrap threshold, so the fused
+    /// accumulator result must equal the exact scalar value lane-wise.
+    #[test]
+    fn mul_reduce_add_matches_scalar_small() {
+        skip_without_ifma!();
+        use core::arch::x86_64::_mm512_set1_epi64;
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed & 0xff
+        };
+        for _ in 0..64 {
+            let (h0, h1, h2) = (next(), next(), next());
+            let (r0, r1, r2) = (next(), next(), next());
+            let (t0, t1, t2) = (next(), next(), next());
+            let z = |v: u64| unsafe { _mm512_set1_epi64(v as i64) };
+            let out = unsafe {
+                super::mul_reduce_add(
+                    z(h0),
+                    z(h1),
+                    z(h2),
+                    z(r0),
+                    z(r1),
+                    z(r2),
+                    z(20 * r1),
+                    z(20 * r2),
+                    z(t0),
+                    z(t1),
+                    z(t2),
+                )
+            };
+            let o0 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.0) };
+            let o1 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.1) };
+            let o2 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.2) };
+            let c0 = h0 * r0 + 20 * (h1 * r2 + h2 * r1) + t0;
+            let c1 = h0 * r1 + h1 * r0 + 20 * h2 * r2 + t1;
+            let c2 = h0 * r2 + h1 * r1 + h2 * r0 + t2;
+            let expect = u128::from(c0) + (u128::from(c1) << 44) + (u128::from(c2) << 88);
+            for lane in 0..8 {
+                let got = u128::from(o0[lane])
+                    + (u128::from(o1[lane]) << 44)
+                    + (u128::from(o2[lane]) << 88);
+                assert_eq!(got, expect, "lane {lane}");
+            }
+        }
     }
 }
