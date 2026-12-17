@@ -607,9 +607,9 @@ mod tests {
             (8768, 33),
             (9215, 16),
             (9217, 16),
-            (131072, 16),
-            (131073, 16),
-            (131073, 65),
+            (131_072, 16),
+            (131_073, 16),
+            (131_073, 65),
             // Six-quad direct band (577..=704): quad/zmm switch and
             // partial-block cases.
             (577, 1),
@@ -625,17 +625,24 @@ mod tests {
             (705, 16),
             (736, 1),
             (767, 16),
-            // Compact tiny-scalar direct band (193..=256) and its AAD gate.
-            (194, 0),
+            // Direct band lower boundary (193..=256) and AAD cases.
+            (194, 16),
             (224, 64),
             (256, 64),
             (256, 65),
             (257, 0),
             (257, 16),
+            (304, 16),
+            (320, 16),
             (320, 64),
             (320, 65),
-            // Wide-tail 5/6-block remainders in direct_wide with full groups
-            // built and AAD-shift cache alignment variants.
+            // Wide-tail 5/6-block remainders: direct_wide uses the wide tail
+            // once full groups built the power table, while the single-pass
+            // direct band keeps those remainders on the bulk poly path.
+            (1057, 16),
+            (1073, 16),
+            (1185, 16),
+            (1201, 16),
             (1153, 16),
             (1153, 33),
             (1216, 16),

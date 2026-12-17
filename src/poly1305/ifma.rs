@@ -616,8 +616,8 @@ mod tests {
     /// accumulator result must equal the exact scalar value lane-wise.
     #[test]
     fn mul_reduce_add_matches_scalar_small() {
-        skip_without_ifma!();
         use core::arch::x86_64::_mm512_set1_epi64;
+        skip_without_ifma!();
         let mut seed = 0x1234_5678_9abc_def1u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -645,9 +645,12 @@ mod tests {
                     z(t2),
                 )
             };
-            let o0 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.0) };
-            let o1 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.1) };
-            let o2 = unsafe { core::mem::transmute::<_, [u64; 8]>(out.2) };
+            let o0 =
+                unsafe { core::mem::transmute::<core::arch::x86_64::__m512i, [u64; 8]>(out.0) };
+            let o1 =
+                unsafe { core::mem::transmute::<core::arch::x86_64::__m512i, [u64; 8]>(out.1) };
+            let o2 =
+                unsafe { core::mem::transmute::<core::arch::x86_64::__m512i, [u64; 8]>(out.2) };
             let c0 = h0 * r0 + 20 * (h1 * r2 + h2 * r1) + t0;
             let c1 = h0 * r1 + h1 * r0 + 20 * h2 * r2 + t1;
             let c2 = h0 * r2 + h1 * r1 + h2 * r0 + t2;

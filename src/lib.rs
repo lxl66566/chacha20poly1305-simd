@@ -111,6 +111,7 @@
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
+    clippy::too_many_lines,
 )]
 // BUGFIX: every `#[inline(always)]` below is downgraded to a plain `#[inline]`
 // hint under `debug_assertions`. LLVM's always-inliner runs even at -O0, so

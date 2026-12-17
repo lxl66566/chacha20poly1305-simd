@@ -87,7 +87,7 @@ RUSTFLAGS='--cfg chacha20poly1305_backend="avx2" -Ctarget-feature=+avx2' cargo b
 
 ## Performance
 
-> Test environment: AMD Ryzen 9 7950X (Zen 4) · Linux · rustc 1.100-nightly  
+> Test environment: AMD Ryzen 9 7950X (Zen 4) · Linux · rustc 1.102-nightly  
 > Workload: AEAD **seal** (`encrypt_in_place_detached`, 16-byte AAD, in-place), throughput = msg / wall time.  
 > Contenders: RustCrypto `chacha20poly1305` 0.11 (`cargo bench --bench aead`, same ISA tier), aws-lc-rs 1.18 (AWS-LC, runtime auto-dispatch) and OpenSSL 4.1.0-dev (static build, `EVP_chacha20_poly1305`, runtime auto-dispatch — on this CPU: AVX-512 ChaCha + AVX-512 IFMA Poly1305; bench driver: [`perf/openssl_bench.c`](perf/openssl_bench.c)).
 
@@ -99,9 +99,9 @@ Speedup:
 
 |                     | vs RustCrypto (same ISA tier) | vs OpenSSL 4.1-dev (auto) | vs aws-lc-rs (auto) |
 | ------------------- | ----------------------------- | ------------------------- | ------------------- |
-| tiny (16–256 B)     | 1.0–1.2×                      | 2.5–3.9×                  | 0.95–1.2×           |
-| mid (512 B – 1 KiB) | 1.0–1.1×                      | 1.5–2.1×                  | ~1.1×               |
-| large (≥ 4 KiB)     | 1.0–2.4×                      | ~1.0×                     | 1.2–1.4×            |
+| tiny (16–256 B)     | 1.02–2.49×                    | 2.5–4.2×                  | 0.95–1.2×           |
+| mid (512 B – 1 KiB) | 1.03–1.90×                    | 1.6–2.5×                  | 1.15–1.24×          |
+| large (≥ 4 KiB)     | 1.00–1.94×                    | 1.08–1.24×                | 1.36–1.55×          |
 
 ## Verification
 

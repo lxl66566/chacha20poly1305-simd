@@ -21,20 +21,20 @@
 <text x='108.0' y='527.0' font-size='11.0' text-anchor='start' fill='#333' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>aws-lc-rs 1.18 · auto</text>
 <line x1='294' y1='523' x2='316' y2='523' stroke='#9467bd' stroke-width='2.4' stroke-dasharray='10 4 2 4'/>
 <text x='324.5' y='527.0' font-size='11.0' text-anchor='start' fill='#333' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>OpenSSL · auto (AVX-512/IFMA)</text>
-<line x1='78' y1='392.3' x2='944' y2='392.3' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='396.3' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>64 MiB/s</text>
-<line x1='78' y1='342.6' x2='944' y2='342.6' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='346.6' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>128 MiB/s</text>
-<line x1='78' y1='292.8' x2='944' y2='292.8' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='296.8' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>256 MiB/s</text>
-<line x1='78' y1='243.1' x2='944' y2='243.1' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='247.1' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>512 MiB/s</text>
-<line x1='78' y1='193.4' x2='944' y2='193.4' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='197.4' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>1 GiB/s</text>
-<line x1='78' y1='143.7' x2='944' y2='143.7' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='147.7' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>2 GiB/s</text>
-<line x1='78' y1='94.0' x2='944' y2='94.0' stroke='#e3e3e3' stroke-width='1'/>
-<text x='70.0' y='98.0' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>4 GiB/s</text>
+<line x1='78' y1='392.8' x2='944' y2='392.8' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='396.8' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>64 MiB/s</text>
+<line x1='78' y1='343.9' x2='944' y2='343.9' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='347.9' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>128 MiB/s</text>
+<line x1='78' y1='295.0' x2='944' y2='295.0' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='299.0' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>256 MiB/s</text>
+<line x1='78' y1='246.1' x2='944' y2='246.1' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='250.1' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>512 MiB/s</text>
+<line x1='78' y1='197.2' x2='944' y2='197.2' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='201.2' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>1 GiB/s</text>
+<line x1='78' y1='148.3' x2='944' y2='148.3' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='152.3' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>2 GiB/s</text>
+<line x1='78' y1='99.3' x2='944' y2='99.3' stroke='#e3e3e3' stroke-width='1'/>
+<text x='70.0' y='103.3' font-size='11' text-anchor='end' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>4 GiB/s</text>
 <line x1='78.0' y1='40' x2='78.0' y2='457' stroke='#efefef' stroke-width='1'/>
 <text x='78.0' y='475.0' font-size='11' text-anchor='middle' fill='#555' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>16 B</text>
 <line x1='129.6' y1='40' x2='129.6' y2='457' stroke='#efefef' stroke-width='1'/>
@@ -62,86 +62,86 @@
 <rect x='78' y='40' width='866' height='417' fill='none' stroke='#bbb'/>
 <text x='511.0' y='552.0' font-size='12' text-anchor='middle' fill='#444' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif'>message size</text>
 <text x='18.0' y='248.5' font-size='12' text-anchor='middle' fill='#444' font-family='system-ui,-apple-system,Segoe UI,Roboto,sans-serif' transform='rotate(-90 18 248.5)'>throughput (seal, in-place)</text>
-<polyline points='78.0,379.9 129.6,336.4 186.2,285.7 240.4,261.2 294.5,245.3 348.6,235.6 402.8,230.4 511.0,226.3 619.2,225.2 727.5,224.8 835.8,224.7 944.0,224.7' fill='none' stroke='#1f77b4' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
-<polyline points='78.0,377.8 129.6,333.3 186.2,283.6 240.4,257.8 294.5,222.2 348.6,208.6 402.8,201.0 511.0,194.8 619.2,193.2 727.5,192.6 835.8,192.7 944.0,192.6' fill='none' stroke='#2ca02c' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
-<polyline points='78.0,397.3 129.6,352.6 186.2,301.4 240.4,269.9 294.5,216.0 348.6,188.6 402.8,169.2 511.0,150.4 619.2,144.7 727.5,143.1 835.8,144.2 944.0,143.0' fill='none' stroke='#ff7f0e' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
-<polyline points='78.0,394.8 129.6,349.6 186.2,302.8 240.4,256.1 294.5,214.6 348.6,180.7 402.8,152.2 511.0,127.1 619.2,119.5 727.5,117.7 835.8,116.9 944.0,117.2' fill='none' stroke='#d62728' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
-<polyline points='78.0,344.2 129.6,301.5 186.2,250.5 240.4,207.3 294.5,172.6 348.6,152.2 402.8,130.9 511.0,109.1 619.2,102.4 727.5,100.7 835.8,101.6 944.0,101.6' fill='none' stroke='#8c564b' stroke-width='2.2' stroke-dasharray='4 2' opacity='1.0'/>
-<circle cx='78.0' cy='344.2' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='129.6' cy='301.5' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='186.2' cy='250.5' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='240.4' cy='207.3' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='294.5' cy='172.6' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='348.6' cy='152.2' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='402.8' cy='130.9' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='511.0' cy='109.1' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='619.2' cy='102.4' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='727.5' cy='100.7' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='835.8' cy='101.6' r='2.6' fill='#8c564b' opacity='1.0'/>
-<circle cx='944.0' cy='101.6' r='2.6' fill='#8c564b' opacity='1.0'/>
-<polyline points='78.0,428.7 129.6,384.4 186.2,331.2 240.4,283.4 294.5,235.3 348.6,198.7 402.8,151.5 511.0,103.0 619.2,83.1 727.5,76.9 835.8,75.6 944.0,75.3' fill='none' stroke='#9467bd' stroke-width='2.6' stroke-dasharray='10 4 2 4' opacity='1.0'/>
+<polyline points='78.0,376.8 129.6,334.6 186.2,285.6 240.4,262.6 294.5,248.3 348.6,239.7 402.8,235.1 511.0,231.4 619.2,230.4 727.5,230.2 835.8,230.1 944.0,230.2' fill='none' stroke='#1f77b4' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
+<polyline points='78.0,373.2 129.6,331.2 186.2,283.7 240.4,259.3 294.5,225.6 348.6,213.8 402.8,207.2 511.0,201.8 619.2,200.4 727.5,200.1 835.8,199.9 944.0,200.0' fill='none' stroke='#2ca02c' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
+<polyline points='78.0,390.8 129.6,347.2 186.2,299.3 240.4,268.3 294.5,213.6 348.6,187.8 402.8,172.6 511.0,155.5 619.2,149.3 727.5,147.7 835.8,147.8 944.0,147.7' fill='none' stroke='#ff7f0e' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
+<polyline points='78.0,392.1 129.6,347.6 186.2,301.8 240.4,256.6 294.5,214.8 348.6,181.8 402.8,155.6 511.0,131.4 619.2,124.4 727.5,122.5 835.8,121.9 944.0,122.2' fill='none' stroke='#d62728' stroke-width='1.8' stroke-dasharray='6 4' opacity='0.55'/>
+<polyline points='78.0,340.4 129.6,299.8 186.2,249.3 240.4,207.0 294.5,173.5 348.6,151.9 402.8,134.3 511.0,114.3 619.2,108.2 727.5,106.4 835.8,106.1 944.0,106.2' fill='none' stroke='#8c564b' stroke-width='2.2' stroke-dasharray='4 2' opacity='1.0'/>
+<circle cx='78.0' cy='340.4' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='129.6' cy='299.8' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='186.2' cy='249.3' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='240.4' cy='207.0' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='294.5' cy='173.5' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='348.6' cy='151.9' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='402.8' cy='134.3' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='511.0' cy='114.3' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='619.2' cy='108.2' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='727.5' cy='106.4' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='835.8' cy='106.1' r='2.6' fill='#8c564b' opacity='1.0'/>
+<circle cx='944.0' cy='106.2' r='2.6' fill='#8c564b' opacity='1.0'/>
+<polyline points='78.0,428.7 129.6,385.2 186.2,332.8 240.4,285.7 294.5,238.4 348.6,202.4 402.8,155.9 511.0,108.2 619.2,88.6 727.5,82.6 835.8,81.2 944.0,81.0' fill='none' stroke='#9467bd' stroke-width='2.6' stroke-dasharray='10 4 2 4' opacity='1.0'/>
 <circle cx='78.0' cy='428.7' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='129.6' cy='384.4' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='186.2' cy='331.2' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='240.4' cy='283.4' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='294.5' cy='235.3' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='348.6' cy='198.7' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='402.8' cy='151.5' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='511.0' cy='103.0' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='619.2' cy='83.1' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='727.5' cy='76.9' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='835.8' cy='75.6' r='2.6' fill='#9467bd' opacity='1.0'/>
-<circle cx='944.0' cy='75.3' r='2.6' fill='#9467bd' opacity='1.0'/>
-<polyline points='78.0,366.3 129.6,331.6 186.2,279.5 240.4,260.0 294.5,241.8 348.6,233.7 402.8,229.1 511.0,225.4 619.2,224.7 727.5,224.3 835.8,224.2 944.0,224.5' fill='none' stroke='#1f77b4' stroke-width='2.4' opacity='1.0'/>
-<circle cx='78.0' cy='366.3' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='129.6' cy='331.6' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='186.2' cy='279.5' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='240.4' cy='260.0' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='294.5' cy='241.8' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='348.6' cy='233.7' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='402.8' cy='229.1' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='511.0' cy='225.4' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='619.2' cy='224.7' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='727.5' cy='224.3' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='835.8' cy='224.2' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<circle cx='944.0' cy='224.5' r='2.6' fill='#1f77b4' opacity='1.0'/>
-<polyline points='78.0,340.5 129.6,305.6 186.2,254.1 240.4,238.4 294.5,219.8 348.6,207.1 402.8,199.9 511.0,193.7 619.2,192.1 727.5,191.6 835.8,191.5 944.0,191.5' fill='none' stroke='#2ca02c' stroke-width='2.4' opacity='1.0'/>
-<circle cx='78.0' cy='340.5' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='129.6' cy='305.6' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='186.2' cy='254.1' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='240.4' cy='238.4' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='294.5' cy='219.8' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='348.6' cy='207.1' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='402.8' cy='199.9' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='511.0' cy='193.7' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='619.2' cy='192.1' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='727.5' cy='191.6' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='835.8' cy='191.5' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<circle cx='944.0' cy='191.5' r='2.6' fill='#2ca02c' opacity='1.0'/>
-<polyline points='78.0,360.4 129.6,316.1 186.2,267.1 240.4,232.9 294.5,215.0 348.6,185.8 402.8,164.4 511.0,137.3 619.2,128.4 727.5,125.9 835.8,125.4 944.0,125.7' fill='none' stroke='#ff7f0e' stroke-width='2.4' opacity='1.0'/>
-<circle cx='78.0' cy='360.4' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='129.6' cy='316.1' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='186.2' cy='267.1' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='240.4' cy='232.9' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='294.5' cy='215.0' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='348.6' cy='185.8' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='402.8' cy='164.4' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='511.0' cy='137.3' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='619.2' cy='128.4' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='727.5' cy='125.9' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='835.8' cy='125.4' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<circle cx='944.0' cy='125.7' r='2.6' fill='#ff7f0e' opacity='1.0'/>
-<polyline points='78.0,331.3 129.6,293.0 186.2,242.6 240.4,211.3 294.5,170.6 348.6,144.2 402.8,124.6 511.0,94.1 619.2,81.6 727.5,78.1 835.8,77.2 944.0,77.3' fill='none' stroke='#d62728' stroke-width='2.4' opacity='1.0'/>
-<circle cx='78.0' cy='331.3' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='129.6' cy='293.0' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='186.2' cy='242.6' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='240.4' cy='211.3' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='294.5' cy='170.6' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='348.6' cy='144.2' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='402.8' cy='124.6' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='511.0' cy='94.1' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='619.2' cy='81.6' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='727.5' cy='78.1' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='835.8' cy='77.2' r='2.6' fill='#d62728' opacity='1.0'/>
-<circle cx='944.0' cy='77.3' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='129.6' cy='385.2' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='186.2' cy='332.8' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='240.4' cy='285.7' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='294.5' cy='238.4' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='348.6' cy='202.4' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='402.8' cy='155.9' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='511.0' cy='108.2' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='619.2' cy='88.6' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='727.5' cy='82.6' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='835.8' cy='81.2' r='2.6' fill='#9467bd' opacity='1.0'/>
+<circle cx='944.0' cy='81.0' r='2.6' fill='#9467bd' opacity='1.0'/>
+<polyline points='78.0,366.0 129.6,327.2 186.2,276.9 240.4,261.0 294.5,244.5 348.6,237.0 402.8,233.0 511.0,230.4 619.2,229.2 727.5,228.9 835.8,228.9 944.0,230.1' fill='none' stroke='#1f77b4' stroke-width='2.4' opacity='1.0'/>
+<circle cx='78.0' cy='366.0' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='129.6' cy='327.2' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='186.2' cy='276.9' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='240.4' cy='261.0' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='294.5' cy='244.5' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='348.6' cy='237.0' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='402.8' cy='233.0' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='511.0' cy='230.4' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='619.2' cy='229.2' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='727.5' cy='228.9' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='835.8' cy='228.9' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<circle cx='944.0' cy='230.1' r='2.6' fill='#1f77b4' opacity='1.0'/>
+<polyline points='78.0,340.6 129.6,304.7 186.2,254.7 240.4,237.0 294.5,222.5 348.6,210.7 402.8,202.3 511.0,195.3 619.2,193.2 727.5,192.8 835.8,192.6 944.0,192.6' fill='none' stroke='#2ca02c' stroke-width='2.4' opacity='1.0'/>
+<circle cx='78.0' cy='340.6' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='129.6' cy='304.7' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='186.2' cy='254.7' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='240.4' cy='237.0' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='294.5' cy='222.5' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='348.6' cy='210.7' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='402.8' cy='202.3' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='511.0' cy='195.3' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='619.2' cy='193.2' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='727.5' cy='192.8' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='835.8' cy='192.6' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<circle cx='944.0' cy='192.6' r='2.6' fill='#2ca02c' opacity='1.0'/>
+<polyline points='78.0,328.7 129.6,290.7 186.2,243.2 240.4,212.8 294.5,190.0 348.6,172.0 402.8,154.1 511.0,138.3 619.2,130.4 727.5,128.8 835.8,128.6 944.0,128.8' fill='none' stroke='#ff7f0e' stroke-width='2.4' opacity='1.0'/>
+<circle cx='78.0' cy='328.7' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='129.6' cy='290.7' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='186.2' cy='243.2' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='240.4' cy='212.8' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='294.5' cy='190.0' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='348.6' cy='172.0' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='402.8' cy='154.1' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='511.0' cy='138.3' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='619.2' cy='130.4' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='727.5' cy='128.8' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='835.8' cy='128.6' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<circle cx='944.0' cy='128.8' r='2.6' fill='#ff7f0e' opacity='1.0'/>
+<polyline points='78.0,327.7 129.6,289.6 186.2,242.2 240.4,210.3 294.5,173.0 348.6,136.6 402.8,124.4 511.0,92.8 619.2,80.5 727.5,77.1 835.8,75.4 944.0,75.3' fill='none' stroke='#d62728' stroke-width='2.4' opacity='1.0'/>
+<circle cx='78.0' cy='327.7' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='129.6' cy='289.6' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='186.2' cy='242.2' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='240.4' cy='210.3' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='294.5' cy='173.0' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='348.6' cy='136.6' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='402.8' cy='124.4' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='511.0' cy='92.8' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='619.2' cy='80.5' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='727.5' cy='77.1' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='835.8' cy='75.4' r='2.6' fill='#d62728' opacity='1.0'/>
+<circle cx='944.0' cy='75.3' r='2.6' fill='#d62728' opacity='1.0'/>
 </svg>

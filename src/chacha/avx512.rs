@@ -2593,7 +2593,7 @@ unsafe fn direct_cipher<const RAW: bool>(
                         store_blk(out, nfull, a, bb, c, d, 0, k);
                     }
                 }
-                if sb + 1 <= nfull {
+                if sb < nfull {
                     if RAW {
                         store_blk_raw(out, sb, a, bb, c, d, 1, BLOCK);
                     } else {
@@ -2692,12 +2692,7 @@ pub(crate) unsafe fn seal_direct(
     }
     let mut key32 = [0u8; 32];
     unsafe { direct_cipher::<false>(state, msg, len, &mut key32) };
-    if aad.len() <= 64 && len <= 4 * BLOCK {
-        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
-        crate::poly1305::tiny::mac_padded(&mut key32, aad, ct, tag_out);
-        return;
-    }
-    if wide_tail(aad.len(), len) {
+    if wide_tail7(aad.len(), len) {
         let mut poly_slot =
             core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
         // SAFETY: callers reached this through the ifma entry points.
@@ -2757,13 +2752,7 @@ pub(crate) unsafe fn open_direct(
     // SAFETY: direct_cipher wrote the first `len` bytes of `ks`.
     let ks = unsafe { &*ks.as_ptr() };
 
-    if aad.len() <= 64 && len <= 4 * BLOCK {
-        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
-        crate::poly1305::tiny::mac_padded(&mut key32, aad, ct, tag_out);
-        unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), &ks[..len]) };
-        return;
-    }
-    if wide_tail(aad.len(), len) {
+    if wide_tail7(aad.len(), len) {
         let mut poly_slot =
             core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
         // SAFETY: callers reached this through the ifma entry points.
@@ -2797,10 +2786,18 @@ pub(crate) unsafe fn open_direct(
     unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
 }
 
-/// Whether the MAC stream (`AAD ‖ CT ‖ lengths`) leaves a remainder past
-/// its last 8-block group that gains from the wide tail fold: 7-block
-/// remainders everywhere, and 5/6-block remainders once at least one full
-/// group has built the power table.
+/// Whether the MAC stream (`AAD ‖ CT ‖ lengths`) leaves 7 whole blocks past
+/// its last 8-block group; only that remainder gains from the wide tail fold
+/// in the single-pass direct paths, where `IfmaTailPoly`'s per-round
+/// broadcasts cost more than the scalar tail saves on shorter remainders.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn wide_tail7(aad_len: usize, msg_len: usize) -> bool {
+    (aad_len.div_ceil(16) + msg_len.div_ceil(16) + 1) % 8 == 7
+}
+
+/// Whether the MAC stream leaves a remainder that gains from the wide tail
+/// fold inside [`direct_wide`]'s fused loop: 7-block remainders everywhere,
+/// and 5/6-block remainders once a full group has built the power table.
 #[cfg_attr(not(debug_assertions), inline(always))]
 fn wide_tail(aad_len: usize, msg_len: usize) -> bool {
     let blocks = aad_len.div_ceil(16) + msg_len.div_ceil(16) + 1;

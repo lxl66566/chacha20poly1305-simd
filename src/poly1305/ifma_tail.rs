@@ -23,14 +23,10 @@ const HIBIT: u64 = 1 << 40;
 /// scalar chain.
 pub(crate) const TAIL_WIDE_MIN: usize = 5;
 
-/// Block position within an 8-block group held by zmm lane `l` after the
-/// `vpunpck{l,h}qdq` transpose of the two 64-byte halves.
-const LANE_POS: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
-
 /// Lanes holding logical positions `8 - r .. 7` for a tail of `r` blocks.
 const TAIL_MASK: [__mmask8; 8] = [0, 0x80, 0xa0, 0xa8, 0xaa, 0xea, 0xfa, 0xfe];
 
-/// Lane whose stored power is `r^r` (`8 - LANE_POS[lane] == r`).
+/// Lane whose stored power is `r^r` for a tail of `r` blocks.
 const TAIL_POW_LANE: [usize; 8] = [0, 7, 5, 3, 1, 6, 4, 2];
 
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -45,7 +41,8 @@ pub(crate) struct IfmaTailPoly {
     pub(crate) h1: __m512i,
     pub(crate) h2: __m512i,
     /// Column-major `lane_cols[j][i]` = limb `j` of lane `i`'s
-    /// `r^(8-LANE_POS[i])` (valid iff `has_lanes`).
+    /// `r^(8-pos[i])` for lane position `pos = [0, 4, 1, 5, 2, 6, 3, 7][i]`
+    /// (valid iff `has_lanes`).
     lane_cols: [[u64; 8]; 3],
     has_lanes: bool,
     has_h: bool,
@@ -298,12 +295,12 @@ impl IfmaTailPoly {
             let start = 8 - r;
             let mut tail = [0u64; 16];
             for j in 0..r {
-                let src = unsafe { self.pending.as_ptr().add(j * 16).cast::<u64>() };
+                let src = unsafe { self.pending.as_ptr().add(j * 16) };
+                let mut b = [0u8; 16];
+                unsafe { core::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 16) };
                 let dst = (start + j) * 2;
-                unsafe {
-                    tail[dst] = src.read_unaligned();
-                    tail[dst + 1] = src.add(1).read_unaligned();
-                }
+                tail[dst] = u64::from_le_bytes(b[..8].try_into().unwrap());
+                tail[dst + 1] = u64::from_le_bytes(b[8..].try_into().unwrap());
             }
             let p = tail.as_ptr().cast::<u8>();
             let (t0, t1, mut t2) = unsafe { load8(p, p.add(64)) };
