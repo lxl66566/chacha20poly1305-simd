@@ -80,7 +80,8 @@ impl Ops for Avx512IfmaOps {
     type Poly = crate::poly1305::ifma::IfmaPoly;
 
     const CHACHA_BATCH: usize = crate::chacha::avx512::BATCH_BLOCKS;
-    const DIRECT_SEAL_MAX: usize = 15 * BLOCK;
+    const DIRECT_OPEN_MAX: usize = crate::chacha::avx512::DIRECT_WIDE_MAX;
+    const DIRECT_SEAL_MAX: usize = crate::chacha::avx512::DIRECT_WIDE_MAX;
     const FUSED_MEDIUM: bool = true;
     const FUSED_OPEN: bool = true;
 
@@ -89,6 +90,14 @@ impl Ops for Avx512IfmaOps {
         // SAFETY: callers reached this through the ifma entry points.
         unsafe {
             crate::chacha::avx512::seal_direct(state, aad, msg.as_mut_ptr(), msg.len(), tag_out);
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn open_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe {
+            crate::chacha::avx512::open_direct(state, aad, msg.as_mut_ptr(), msg.len(), tag_out);
         }
     }
 
@@ -427,8 +436,8 @@ mod tests {
             (3072, 64),
             (8192, 48),
             // seal_direct band boundaries: quad/zmm kernel switch at 448,
-            // single-kernel cap at 960 (961 falls back to the medium path),
-            // and partial-block cases in each band.
+            // single-kernel cap at 960 (direct_wide takes 961..=8192), and
+            // partial-block cases in each band.
             (447, 16),
             (448, 0),
             (448, 16),
@@ -470,6 +479,87 @@ mod tests {
             (1024, 80),
             (1024, 128),
             (1024, 129),
+            // direct open band (193..=960) and direct_wide (961..=8192):
+            // single/partial fused batches, small block tails, and the
+            // MAC prologue cache-drain/pair paths across aad shifts.
+            (193, 1),
+            (255, 48),
+            (256, 0),
+            (320, 33),
+            (448, 0),
+            (449, 80),
+            (512, 48),
+            (576, 64),
+            (768, 15),
+            (960, 0),
+            (961, 80),
+            (1024, 48),
+            (1152, 33),
+            (1280, 0),
+            (1472, 16),
+            (1473, 16),
+            (1536, 1),
+            (1537, 16),
+            (1600, 80),
+            (1728, 0),
+            (1792, 16),
+            (1920, 48),
+            (1984, 16),
+            (2048, 0),
+            (2048, 48),
+            (2048, 64),
+            (2048, 80),
+            (2048, 128),
+            // direct_wide (2049..=8192): 16-block fused batches, quad tail
+            // thresholds (1..=4 / 5..=8 / 9..=16 blocks), and AAD shifts
+            // covering cached 0/4/8 drain and pair paths.
+            (2049, 16),
+            (2111, 16),
+            (2112, 16),
+            (2176, 16),
+            (2432, 0),
+            (2560, 0),
+            (2560, 16),
+            (2688, 0),
+            (3071, 16),
+            (3073, 16),
+            (3200, 48),
+            (4095, 80),
+            (4096, 0),
+            (4096, 3),
+            (4096, 15),
+            (4096, 16),
+            (4096, 17),
+            (4096, 33),
+            (4096, 47),
+            (4096, 48),
+            (4096, 49),
+            (4096, 63),
+            (4096, 65),
+            (4096, 79),
+            (4096, 80),
+            (4096, 81),
+            (4096, 128),
+            (5120, 16),
+            (6144, 48),
+            (7168, 0),
+            (8191, 16),
+            (8192, 0),
+            (8192, 16),
+            (8192, 128),
+            // Generic fused medium tails past direct_wide: bulk hand-off,
+            // 512-byte steady iterations, and 1..=8-block partial tails.
+            (8193, 16),
+            (8704, 0),
+            (9216, 16),
+            (9217, 48),
+            (9728, 128),
+            (12288, 16),
+            (16384, 16),
+            (16385, 65),
+            (20480, 80),
+            (65536, 16),
+            (65537, 0),
         ] {
             let msg: Vec<u8> = (0..len).map(|i| (i * 37 + 3) as u8).collect();
             let aad: Vec<u8> = (0..aad_len).map(|i| (i * 41 + 1) as u8).collect();

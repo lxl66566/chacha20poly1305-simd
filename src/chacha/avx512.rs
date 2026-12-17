@@ -20,6 +20,9 @@ use crate::chacha::{BLOCK, State};
 /// Blocks per bulk batch (word-major zmm kernel).
 pub(crate) const BATCH_BLOCKS: usize = 16;
 
+/// Largest message handled by the direct wide path (32..=128 message blocks).
+pub(crate) const DIRECT_WIDE_MAX: usize = 128 * BLOCK;
+
 /// Load the constant/key rows of `state` broadcast into both 128-bit lanes.
 #[cfg_attr(not(debug_assertions), inline(always))]
 unsafe fn rows(state: &State) -> [__m256i; 3] {
@@ -492,6 +495,37 @@ macro_rules! dr16 {
     }};
 }
 
+/// XOR-store one assembled 16-word keystream block at `b` in `buf`.
+macro_rules! xor_store_block {
+    ($buf:expr, $b:expr, $ks:expr) => {{
+        let p = $buf.add($b * BLOCK);
+        _mm512_storeu_si512(
+            p.cast(),
+            _mm512_xor_si512(_mm512_loadu_si512(p.cast()), $ks),
+        );
+    }};
+}
+
+/// Emit the four blocks `j, 4+j, 8+j, 12+j` from the four word groups
+/// `$a,$b,$c,$d`: after [`tr4z`], register `x_{4g+j}` holds words `4g..4g+3`
+/// of block `4ℓ+j` in its 128-bit lane ℓ, so for fixed `j` a 4×4 transpose
+/// of 128-bit lanes yields all four blocks. `vshufi32x4` does it in two
+/// shuffles per block with immediate indices instead of the three
+/// `vpermt2d` gathers (and two index vectors) the block-at-a-time gather
+/// required.
+macro_rules! emit_lane_group {
+    ($buf:expr, $j:expr, $a:ident, $b:ident, $c:ident, $d:ident) => {{
+        let p01_0 = _mm512_shuffle_i32x4::<0x44>($a, $b);
+        let p01_1 = _mm512_shuffle_i32x4::<0xee>($a, $b);
+        let p23_0 = _mm512_shuffle_i32x4::<0x44>($c, $d);
+        let p23_1 = _mm512_shuffle_i32x4::<0xee>($c, $d);
+        xor_store_block!($buf, $j, _mm512_shuffle_i32x4::<0x88>(p01_0, p23_0));
+        xor_store_block!($buf, $j + 4, _mm512_shuffle_i32x4::<0xdd>(p01_0, p23_0));
+        xor_store_block!($buf, $j + 8, _mm512_shuffle_i32x4::<0x88>(p01_1, p23_1));
+        xor_store_block!($buf, $j + 12, _mm512_shuffle_i32x4::<0xdd>(p01_1, p23_1));
+    }};
+}
+
 /// Feed-forward add ($bc = word broadcast closure, $ctr = original counter
 /// row), 16×16 dword transpose, XOR into `buf`, store.
 macro_rules! emit16 {
@@ -533,65 +567,18 @@ macro_rules! emit16 {
         $x14 = _mm512_add_epi32($x14, ($bc)(14));
         $x15 = _mm512_add_epi32($x15, ($bc)(15));
 
-        // 16×16 dword transpose: in-lane 4×4 per word group, then a
-        // 2-level `vpermt2d` gather assembling block b = 4ℓ+k from lane ℓ
-        // of piece k of each group.
+        // 16×16 dword transpose: in-lane 4×4 per word group, then one
+        // 4×4 lane transpose per word position.
         tr4z!($x0, $x1, $x2, $x3);
         tr4z!($x4, $x5, $x6, $x7);
         tr4z!($x8, $x9, $x10, $x11);
         tr4z!($x12, $x13, $x14, $x15);
 
         let buf = $buf;
-        let idx_b = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
-        // Explicitly named registers (NOT an indexed array — the array form
-        // made LLVM spill all 16 transposed states to the stack per block).
-        macro_rules! emit {
-            ($b: expr,$l: expr,$g0: ident,$g1: ident,$g2: ident,$g3: ident) => {{
-                const L: i32 = 4 * $l;
-                let idx_a = _mm512_setr_epi32(
-                    L,
-                    L + 1,
-                    L + 2,
-                    L + 3,
-                    16 + L,
-                    16 + L + 1,
-                    16 + L + 2,
-                    16 + L + 3,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let lo = _mm512_permutex2var_epi32($g0, idx_a, $g1);
-                let hi = _mm512_permutex2var_epi32($g2, idx_a, $g3);
-                let block = _mm512_permutex2var_epi32(lo, idx_b, hi);
-                let p = buf.add($b * BLOCK);
-                _mm512_storeu_si512(
-                    p.cast(),
-                    _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
-                );
-            }};
-        }
-        emit!(0, 0, $x0, $x4, $x8, $x12);
-        emit!(1, 0, $x1, $x5, $x9, $x13);
-        emit!(2, 0, $x2, $x6, $x10, $x14);
-        emit!(3, 0, $x3, $x7, $x11, $x15);
-        emit!(4, 1, $x0, $x4, $x8, $x12);
-        emit!(5, 1, $x1, $x5, $x9, $x13);
-        emit!(6, 1, $x2, $x6, $x10, $x14);
-        emit!(7, 1, $x3, $x7, $x11, $x15);
-        emit!(8, 2, $x0, $x4, $x8, $x12);
-        emit!(9, 2, $x1, $x5, $x9, $x13);
-        emit!(10, 2, $x2, $x6, $x10, $x14);
-        emit!(11, 2, $x3, $x7, $x11, $x15);
-        emit!(12, 3, $x0, $x4, $x8, $x12);
-        emit!(13, 3, $x1, $x5, $x9, $x13);
-        emit!(14, 3, $x2, $x6, $x10, $x14);
-        emit!(15, 3, $x3, $x7, $x11, $x15);
+        emit_lane_group!(buf, 0, $x0, $x4, $x8, $x12);
+        emit_lane_group!(buf, 1, $x1, $x5, $x9, $x13);
+        emit_lane_group!(buf, 2, $x2, $x6, $x10, $x14);
+        emit_lane_group!(buf, 3, $x3, $x7, $x11, $x15);
     }};
 }
 
@@ -699,54 +686,10 @@ macro_rules! emit16o {
         tr4z!($x8, $x9, $x10, $x11);
         tr4z!($x12, $x13, $x14, $x15);
         let buf = $buf;
-        let idx_b = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
-        macro_rules! emit {
-            ($b: expr,$l: expr,$g0: ident,$g1: ident,$g2: ident,$g3: ident) => {{
-                const L: i32 = 4 * $l;
-                let idx_a = _mm512_setr_epi32(
-                    L,
-                    L + 1,
-                    L + 2,
-                    L + 3,
-                    16 + L,
-                    16 + L + 1,
-                    16 + L + 2,
-                    16 + L + 3,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let lo = _mm512_permutex2var_epi32($g0, idx_a, $g1);
-                let hi = _mm512_permutex2var_epi32($g2, idx_a, $g3);
-                let block = _mm512_permutex2var_epi32(lo, idx_b, hi);
-                let p = buf.add($b * BLOCK);
-                _mm512_storeu_si512(
-                    p.cast(),
-                    _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
-                );
-            }};
-        }
-        emit!(0, 0, $x0, $x4, $x8, $x12);
-        emit!(1, 0, $x1, $x5, $x9, $x13);
-        emit!(2, 0, $x2, $x6, $x10, $x14);
-        emit!(3, 0, $x3, $x7, $x11, $x15);
-        emit!(4, 1, $x0, $x4, $x8, $x12);
-        emit!(5, 1, $x1, $x5, $x9, $x13);
-        emit!(6, 1, $x2, $x6, $x10, $x14);
-        emit!(7, 1, $x3, $x7, $x11, $x15);
-        emit!(8, 2, $x0, $x4, $x8, $x12);
-        emit!(9, 2, $x1, $x5, $x9, $x13);
-        emit!(10, 2, $x2, $x6, $x10, $x14);
-        emit!(11, 2, $x3, $x7, $x11, $x15);
-        emit!(12, 3, $x0, $x4, $x8, $x12);
-        emit!(13, 3, $x1, $x5, $x9, $x13);
-        emit!(14, 3, $x2, $x6, $x10, $x14);
-        emit!(15, 3, $x3, $x7, $x11, $x15);
+        emit_lane_group!(buf, 0, $x0, $x4, $x8, $x12);
+        emit_lane_group!(buf, 1, $x1, $x5, $x9, $x13);
+        emit_lane_group!(buf, 2, $x2, $x6, $x10, $x14);
+        emit_lane_group!(buf, 3, $x3, $x7, $x11, $x15);
     }};
 }
 
@@ -838,6 +781,26 @@ pub(crate) unsafe fn xor_batch16(state: &mut State, buf: *mut u8) {
     );
 }
 
+/// Compile-time scheduling fence. LLVM's machine scheduler reorders the
+/// straight-line zmm arithmetic in a block and sunk all eight Poly1305
+/// rounds after the ChaCha rounds, serializing two independent dependency
+/// chains (and spilling the 1 KiB keystream to the stack in between). Tying
+/// the live zmm state through an empty `inout` asm creates scheduling edges
+/// that pin one Poly1305 round between consecutive ChaCha double rounds,
+/// without emitting any instruction (the hardware sees no new dependency).
+/// Zen 4 measurements: narrowing the operand list (x0..x3) or fencing one
+/// side of the round is within noise; removing the fence lets LLVM cluster
+/// all eight rounds after ChaCha (~7% slower).
+macro_rules! sched_fence {
+    ($($v:ident),+ $(,)?) => {
+        core::arch::asm!(
+            concat!("/* ", $("{", stringify!($v), "}"),+, "*/"),
+            $($v = inout(zmm_reg) $v),+,
+            options(nostack, preserves_flags),
+        )
+    };
+}
+
 /// Fused seal bulk: loops [`xor_batch16_fused_seal`]'s interleave over the
 /// whole bulk region, keeping the Poly1305 H/powers and (via the macro
 /// expansion) the cipher schedule entirely in registers across batches —
@@ -895,8 +858,8 @@ pub(crate) unsafe fn xor_batch16_seal_bulk(
 
         macro_rules! poly_round {
             () => {{
-                let (t0, t1, t2) = load8(pptr, pptr.add(64));
                 let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+                let (t0, t1, t2) = load8(pptr, pptr.add(64));
                 h0 = _mm512_add_epi64(g0, t0);
                 h1 = _mm512_add_epi64(g1, t1);
                 h2 = _mm512_add_epi64(g2, t2);
@@ -907,35 +870,83 @@ pub(crate) unsafe fn xor_batch16_seal_bulk(
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
@@ -1043,8 +1054,8 @@ pub(crate) unsafe fn xor_batch16_open_bulk(
 
         macro_rules! poly_round {
             () => {{
-                let (t0, t1, t2) = load8(pptr, pptr.add(64));
                 let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+                let (t0, t1, t2) = load8(pptr, pptr.add(64));
                 h0 = _mm512_add_epi64(g0, t0);
                 h1 = _mm512_add_epi64(g1, t1);
                 h2 = _mm512_add_epi64(g2, t2);
@@ -1055,35 +1066,83 @@ pub(crate) unsafe fn xor_batch16_open_bulk(
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         poly_round!();
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
         dr16!(
             x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
         );
@@ -1299,6 +1358,73 @@ macro_rules! rounds8_fused {
     }};
 }
 
+/// Variable-quad variant of [`rounds8_fused`]: one double round per quad
+/// list entry (`qr` row, `to_cols`, `qr`, `to_rows`), up to eight woven
+/// `$pr` slots between the ten double rounds, then feed-forward. Used by
+/// the 1..=2-quad direct tail so its MAC windows overlap the final blocks.
+macro_rules! rounds_k_fused {
+    (
+        $n:expr,
+        $v0:expr,
+        $v1:expr,
+        $v2:expr,
+        $pr:ident,
+        $(($a:ident, $b:ident, $c:ident, $d:ident, $ctr:ident)),+ $(,)?
+    ) => {{
+        let n = $n;
+        macro_rules! drk {
+            () => {{
+                $(
+                    qr!($a, $b, $c, $d);
+                    to_cols!($a, $b, $c, $d);
+                    qr!($a, $b, $c, $d);
+                    to_rows!($a, $b, $c, $d);
+                )+
+            }};
+        }
+        drk!();
+        if n > 0 {
+            $pr!();
+        }
+        drk!();
+        if n > 1 {
+            $pr!();
+        }
+        drk!();
+        if n > 2 {
+            $pr!();
+        }
+        drk!();
+        if n > 3 {
+            $pr!();
+        }
+        drk!();
+        if n > 4 {
+            $pr!();
+        }
+        drk!();
+        if n > 5 {
+            $pr!();
+        }
+        drk!();
+        if n > 6 {
+            $pr!();
+        }
+        drk!();
+        if n > 7 {
+            $pr!();
+        }
+        drk!();
+        drk!();
+        $(
+            $a = _mm256_add_epi32($a, $v0);
+            $b = _mm256_add_epi32($b, $v1);
+            $c = _mm256_add_epi32($c, $v2);
+            $d = _mm256_add_epi32($d, $ctr);
+        )+
+    }};
+}
+
 /// XOR-store one 64-byte block (row registers of one quad, `lane` 0|1) with
 /// `k` bytes written (`k == BLOCK`: plain stores; `k < BLOCK`: AVX-512VL
 /// masked stores, so partial tails never touch memory past the message).
@@ -1345,6 +1471,42 @@ unsafe fn store_blk(
     }
 }
 
+/// Raw-store one 64-byte block (row registers of one quad, `lane` 0|1) with
+/// `k` bytes written: keystream without touching `buf` (`k < BLOCK` uses
+/// AVX-512VL masked stores). Mirror of [`store_blk`] for the open direct path.
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn store_blk_raw(
+    buf: *mut u8,
+    idx: usize,
+    a: __m256i,
+    b: __m256i,
+    c: __m256i,
+    d: __m256i,
+    lane: usize,
+    k: usize,
+) {
+    unsafe {
+        let lo = emit_lo(a, b, lane);
+        let hi = emit_hi(c, d, lane);
+        let p = buf.add(idx * BLOCK);
+        if k == BLOCK {
+            _mm256_storeu_si256(p.cast(), lo);
+            _mm256_storeu_si256(p.add(32).cast(), hi);
+        } else {
+            let (k0, k1) = (k.min(32), k - k.min(32));
+            if k0 > 0 {
+                let m = ((1u64 << k0) - 1) as __mmask32;
+                _mm256_mask_storeu_epi8(p.cast(), m, lo);
+            }
+            if k1 > 0 {
+                let m = ((1u64 << k1) - 1) as __mmask32;
+                _mm256_mask_storeu_epi8(p.add(32).cast(), m, hi);
+            }
+        }
+    }
+}
+
 /// XOR-store both blocks of one finalized quad (128 bytes at `buf`).
 #[cfg_attr(not(debug_assertions), inline(always))]
 unsafe fn store_quad(buf: *mut u8, a: __m256i, b: __m256i, c: __m256i, d: __m256i) {
@@ -1354,13 +1516,13 @@ unsafe fn store_quad(buf: *mut u8, a: __m256i, b: __m256i, c: __m256i, d: __m256
     }
 }
 
-/// XOR-store `nfull` whole blocks plus a `k`-byte masked partial block
-/// (`k < 64`) from four finalized quads, covering any 1..=511-byte tail.
-/// The runtime `nfull` indexing forces a one-time register spill — fine at
-/// once per message.
+/// XOR-store (or raw-store when `RAW`) `nfull` whole blocks plus a `k`-byte
+/// masked partial block (`k < 64`) from four finalized quads, covering any
+/// 1..=511-byte tail. The runtime `nfull` indexing forces a one-time
+/// register spill — fine at once per message.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
-unsafe fn emit_partial(
+unsafe fn emit_partial<const RAW: bool>(
     buf: *mut u8,
     nfull: usize,
     k: usize,
@@ -1389,11 +1551,23 @@ unsafe fn emit_partial(
     ];
     for b in 0..nfull {
         let (a, bb, c, d) = quads[b / 2];
-        unsafe { store_blk(buf, b, a, bb, c, d, b % 2, BLOCK) };
+        unsafe {
+            if RAW {
+                store_blk_raw(buf, b, a, bb, c, d, b % 2, BLOCK);
+            } else {
+                store_blk(buf, b, a, bb, c, d, b % 2, BLOCK);
+            }
+        }
     }
     if k > 0 {
         let (a, bb, c, d) = quads[nfull / 2];
-        unsafe { store_blk(buf, nfull, a, bb, c, d, nfull % 2, k) };
+        unsafe {
+            if RAW {
+                store_blk_raw(buf, nfull, a, bb, c, d, nfull % 2, k);
+            } else {
+                store_blk(buf, nfull, a, bb, c, d, nfull % 2, k);
+            }
+        }
     }
 }
 
@@ -1458,6 +1632,7 @@ pub(crate) unsafe fn seal_medium(
     }
     let nfull = r / BLOCK;
     let k = r % BLOCK;
+    let blocks = nfull + usize::from(k > 0);
     let rounds = ((off - poly_off) / 128).min((len - poly_off) / 128).min(8);
     // Below ~3 stored blocks the cascade tail beats an 8-block computation
     // with most of its results discarded.
@@ -1482,8 +1657,8 @@ pub(crate) unsafe fn seal_medium(
     let mut pptr = msg.add(poly_off);
     macro_rules! pr {
         () => {{
-            let (t0, t1, t2) = load8(pptr, pptr.add(64));
             let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+            let (t0, t1, t2) = load8(pptr, pptr.add(64));
             h0 = _mm512_add_epi64(g0, t0);
             h1 = _mm512_add_epi64(g1, t1);
             h2 = _mm512_add_epi64(g2, t2);
@@ -1491,42 +1666,91 @@ pub(crate) unsafe fn seal_medium(
         }};
     }
     let base = state.words[12];
-    let od0 = ctr_row(state, base, 0);
-    let od1 = ctr_row(state, base, 1);
-    let od2 = ctr_row(state, base, 2);
-    let od3 = ctr_row(state, base, 3);
-    state.advance((nfull + usize::from(k > 0)) as u32);
-    let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], od0);
-    let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], od1);
-    let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], od2);
-    let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], od3);
-    rounds8_fused!(
-        rounds, v[0], v[1], v[2], pr, od0, od1, od2, od3, a0, b0, c0, d0, a1, b1, c1, d1, a2, b2,
-        c2, d2, a3, b3, c3, d3
-    );
-    // pptr's final increment (inside `pr`) has no later consumer here.
-    let _ = pptr;
-    emit_partial(
-        msg.add(off),
-        nfull,
-        k,
-        a0,
-        b0,
-        c0,
-        d0,
-        a1,
-        b1,
-        c1,
-        d1,
-        a2,
-        b2,
-        c2,
-        d2,
-        a3,
-        b3,
-        c3,
-        d3,
-    );
+    state.advance(blocks as u32);
+    if blocks <= 4 {
+        let out = msg.add(off);
+        if blocks <= 2 {
+            let ctr = ctr_row(state, base, 0);
+            let (mut a, mut b, mut c, mut d) = (v[0], v[1], v[2], ctr);
+            rounds_k_fused!(rounds, v[0], v[1], v[2], pr, (a, b, c, d, ctr));
+            unsafe {
+                for i in 0..nfull {
+                    store_blk(out, i, a, b, c, d, i % 2, BLOCK);
+                }
+                if k > 0 {
+                    store_blk(out, nfull, a, b, c, d, nfull % 2, k);
+                }
+            }
+        } else {
+            let ctr0 = ctr_row(state, base, 0);
+            let ctr1 = ctr_row(state, base, 1);
+            let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctr0);
+            let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctr1);
+            rounds_k_fused!(
+                rounds,
+                v[0],
+                v[1],
+                v[2],
+                pr,
+                (a0, b0, c0, d0, ctr0),
+                (a1, b1, c1, d1, ctr1)
+            );
+            unsafe {
+                for i in 0..nfull {
+                    let (a, b, c, d) = if i < 2 {
+                        (a0, b0, c0, d0)
+                    } else {
+                        (a1, b1, c1, d1)
+                    };
+                    store_blk(out, i, a, b, c, d, i % 2, BLOCK);
+                }
+                if k > 0 {
+                    let (a, b, c, d) = if nfull < 2 {
+                        (a0, b0, c0, d0)
+                    } else {
+                        (a1, b1, c1, d1)
+                    };
+                    store_blk(out, nfull, a, b, c, d, nfull % 2, k);
+                }
+            }
+        }
+        let _ = pptr;
+    } else {
+        let od0 = ctr_row(state, base, 0);
+        let od1 = ctr_row(state, base, 1);
+        let od2 = ctr_row(state, base, 2);
+        let od3 = ctr_row(state, base, 3);
+        let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], od0);
+        let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], od1);
+        let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], od2);
+        let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], od3);
+        rounds8_fused!(
+            rounds, v[0], v[1], v[2], pr, od0, od1, od2, od3, a0, b0, c0, d0, a1, b1, c1, d1, a2,
+            b2, c2, d2, a3, b3, c3, d3
+        );
+        let _ = pptr;
+        emit_partial::<false>(
+            msg.add(off),
+            nfull,
+            k,
+            a0,
+            b0,
+            c0,
+            d0,
+            a1,
+            b1,
+            c1,
+            d1,
+            a2,
+            b2,
+            c2,
+            d2,
+            a3,
+            b3,
+            c3,
+            d3,
+        );
+    }
     off = len;
     poly_off += 128 * rounds;
     poly.h0 = h0;
@@ -1594,8 +1818,8 @@ pub(crate) unsafe fn open_medium(
     let mut pptr = msg.add(poly_off);
     macro_rules! pr {
         () => {{
-            let (t0, t1, t2) = load8(pptr, pptr.add(64));
             let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+            let (t0, t1, t2) = load8(pptr, pptr.add(64));
             h0 = _mm512_add_epi64(g0, t0);
             h1 = _mm512_add_epi64(g1, t1);
             h2 = _mm512_add_epi64(g2, t2);
@@ -1656,41 +1880,91 @@ pub(crate) unsafe fn open_medium(
                 0
             };
             let nfull = stored / BLOCK;
+            let blocks = nfull + usize::from(k > 0);
             let base = state.words[12];
-            let od0 = ctr_row(state, base, 0);
-            let od1 = ctr_row(state, base, 1);
-            let od2 = ctr_row(state, base, 2);
-            let od3 = ctr_row(state, base, 3);
-            state.advance((nfull + usize::from(k > 0)) as u32);
-            let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], od0);
-            let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], od1);
-            let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], od2);
-            let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], od3);
-            rounds8_fused!(
-                rounds, v[0], v[1], v[2], pr, od0, od1, od2, od3, a0, b0, c0, d0, a1, b1, c1, d1,
-                a2, b2, c2, d2, a3, b3, c3, d3
-            );
-            emit_partial(
-                msg.add(off),
-                nfull,
-                k,
-                a0,
-                b0,
-                c0,
-                d0,
-                a1,
-                b1,
-                c1,
-                d1,
-                a2,
-                b2,
-                c2,
-                d2,
-                a3,
-                b3,
-                c3,
-                d3,
-            );
+            state.advance(blocks as u32);
+            if blocks <= 4 {
+                let out = msg.add(off);
+                if blocks <= 2 {
+                    let ctr = ctr_row(state, base, 0);
+                    let (mut a, mut b, mut c, mut d) = (v[0], v[1], v[2], ctr);
+                    rounds_k_fused!(rounds, v[0], v[1], v[2], pr, (a, b, c, d, ctr));
+                    unsafe {
+                        for i in 0..nfull {
+                            store_blk(out, i, a, b, c, d, i % 2, BLOCK);
+                        }
+                        if k > 0 {
+                            store_blk(out, nfull, a, b, c, d, nfull % 2, k);
+                        }
+                    }
+                } else {
+                    let ctr0 = ctr_row(state, base, 0);
+                    let ctr1 = ctr_row(state, base, 1);
+                    let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctr0);
+                    let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctr1);
+                    rounds_k_fused!(
+                        rounds,
+                        v[0],
+                        v[1],
+                        v[2],
+                        pr,
+                        (a0, b0, c0, d0, ctr0),
+                        (a1, b1, c1, d1, ctr1)
+                    );
+                    unsafe {
+                        for i in 0..nfull {
+                            let (a, b, c, d) = if i < 2 {
+                                (a0, b0, c0, d0)
+                            } else {
+                                (a1, b1, c1, d1)
+                            };
+                            store_blk(out, i, a, b, c, d, i % 2, BLOCK);
+                        }
+                        if k > 0 {
+                            let (a, b, c, d) = if nfull < 2 {
+                                (a0, b0, c0, d0)
+                            } else {
+                                (a1, b1, c1, d1)
+                            };
+                            store_blk(out, nfull, a, b, c, d, nfull % 2, k);
+                        }
+                    }
+                }
+            } else {
+                let od0 = ctr_row(state, base, 0);
+                let od1 = ctr_row(state, base, 1);
+                let od2 = ctr_row(state, base, 2);
+                let od3 = ctr_row(state, base, 3);
+                let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], od0);
+                let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], od1);
+                let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], od2);
+                let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], od3);
+                rounds8_fused!(
+                    rounds, v[0], v[1], v[2], pr, od0, od1, od2, od3, a0, b0, c0, d0, a1, b1, c1,
+                    d1, a2, b2, c2, d2, a3, b3, c3, d3
+                );
+                emit_partial::<false>(
+                    msg.add(off),
+                    nfull,
+                    k,
+                    a0,
+                    b0,
+                    c0,
+                    d0,
+                    a1,
+                    b1,
+                    c1,
+                    d1,
+                    a2,
+                    b2,
+                    c2,
+                    d2,
+                    a3,
+                    b3,
+                    c3,
+                    d3,
+                );
+            }
             off += nfull * BLOCK + k;
             poly_off += 128 * rounds;
         }
@@ -1707,13 +1981,13 @@ pub(crate) unsafe fn open_medium(
 // ── Whole-message direct seal (16-block zmm batches from counter 0) ──
 //
 // The engine's generic prologue pays a serialized 2-block key kernel
-// (gen_key_xor2) before any bulk kernel; on sub-2 KiB messages the medium
-// path above adds another quad batch, and with no ciphertext lag the MAC
-// runs fully serial after the cipher. Here ONE word-major zmm kernel
-// derives the Poly1305 key from block 0 AND encrypts blocks 1..=15 (masked
-// partial store for the final block); messages past 960 bytes get a second
-// zmm batch with up to 7 IFMA MAC rounds woven between the double rounds,
-// reading only kernel-1 ciphertext (< 960) — no store→load hazards.
+// (gen_key_xor2) before any bulk kernel; below 2 KiB the medium path adds
+// another quad batch, and with no ciphertext lag the MAC runs fully serial
+// after the cipher. Here kernel 1 derives the Poly1305 key from block 0
+// AND encrypts blocks 1..=15 (masked partial store for the final block);
+// messages past 960 bytes continue with fused 16-block zmm batches
+// (`fused16_run`) weaving up to eight IFMA MAC rounds between the double
+// rounds, then a quad tail covering the last < 1024 bytes.
 
 /// emit16 variant for kernel 1: block 0 goes (raw keystream) to `key64`,
 /// blocks `1..=n1` XOR-store at `(b-1)*BLOCK`, plus a `k1`-byte masked
@@ -1727,6 +2001,7 @@ macro_rules! emit16k {
         $ctr:expr,
         $n1:expr,
         $k1:expr,
+        $raw:expr,
         $x0:ident,
         $x1:ident,
         $x2:ident,
@@ -1770,68 +2045,264 @@ macro_rules! emit16k {
         let key64 = $key64;
         let n1 = $n1;
         let k1 = $k1;
-        let idx_b = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23);
+        let raw: bool = $raw;
         macro_rules! emitk {
-            ($b: literal,$l: literal,$g0: ident,$g1: ident,$g2: ident,$g3: ident) => {{
-                const L: i32 = 4 * $l;
-                let idx_a = _mm512_setr_epi32(
-                    L,
-                    L + 1,
-                    L + 2,
-                    L + 3,
-                    16 + L,
-                    16 + L + 1,
-                    16 + L + 2,
-                    16 + L + 3,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let lo = _mm512_permutex2var_epi32($g0, idx_a, $g1);
-                let hi = _mm512_permutex2var_epi32($g2, idx_a, $g3);
-                let block = _mm512_permutex2var_epi32(lo, idx_b, hi);
-                if $b == 0 {
+            ($idx: expr,$ks: expr) => {{
+                let block = $ks;
+                let b: usize = $idx;
+                if b == 0 {
                     _mm512_storeu_si512(key64.as_mut_ptr().cast(), block);
                 } else {
-                    let bi = $b - 1;
+                    let bi = b - 1;
                     let p = buf.add(bi * BLOCK);
                     if bi < n1 {
-                        _mm512_storeu_si512(
-                            p.cast(),
-                            _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
-                        );
+                        if raw {
+                            _mm512_storeu_si512(p.cast(), block);
+                        } else {
+                            _mm512_storeu_si512(
+                                p.cast(),
+                                _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
+                            );
+                        }
                     } else if bi == n1 && k1 > 0 {
                         let m = ((1u64 << k1) - 1) as __mmask64;
+                        if raw {
+                            _mm512_mask_storeu_epi8(p.cast(), m, block);
+                        } else {
+                            _mm512_mask_storeu_epi8(
+                                p.cast(),
+                                m,
+                                _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
+                            );
+                        }
+                    }
+                }
+            }};
+        }
+        macro_rules! lane_group_k {
+            ($j: expr,$a: ident,$b: ident,$c: ident,$d: ident) => {{
+                let p01_0 = _mm512_shuffle_i32x4::<0x44>($a, $b);
+                let p01_1 = _mm512_shuffle_i32x4::<0xee>($a, $b);
+                let p23_0 = _mm512_shuffle_i32x4::<0x44>($c, $d);
+                let p23_1 = _mm512_shuffle_i32x4::<0xee>($c, $d);
+                emitk!($j, _mm512_shuffle_i32x4::<0x88>(p01_0, p23_0));
+                emitk!($j + 4, _mm512_shuffle_i32x4::<0xdd>(p01_0, p23_0));
+                emitk!($j + 8, _mm512_shuffle_i32x4::<0x88>(p01_1, p23_1));
+                emitk!($j + 12, _mm512_shuffle_i32x4::<0xdd>(p01_1, p23_1));
+            }};
+        }
+        lane_group_k!(0, $x0, $x4, $x8, $x12);
+        lane_group_k!(1, $x1, $x5, $x9, $x13);
+        lane_group_k!(2, $x2, $x6, $x10, $x14);
+        lane_group_k!(3, $x3, $x7, $x11, $x15);
+    }};
+}
+
+/// Feed-forward, transpose, and store all sixteen blocks from the broadcast
+/// originals (`$o12` is the current counter row). `$raw` stores keystream
+/// directly instead of XORing into the buffer.
+macro_rules! emit16x {
+    (
+        $buf:expr,
+        $raw:expr,
+        $o0:ident,
+        $o1:ident,
+        $o2:ident,
+        $o3:ident,
+        $o4:ident,
+        $o5:ident,
+        $o6:ident,
+        $o7:ident,
+        $o8:ident,
+        $o9:ident,
+        $o10:ident,
+        $o11:ident,
+        $o12:ident,
+        $o13:ident,
+        $o14:ident,
+        $o15:ident,
+        $x0:ident,
+        $x1:ident,
+        $x2:ident,
+        $x3:ident,
+        $x4:ident,
+        $x5:ident,
+        $x6:ident,
+        $x7:ident,
+        $x8:ident,
+        $x9:ident,
+        $x10:ident,
+        $x11:ident,
+        $x12:ident,
+        $x13:ident,
+        $x14:ident,
+        $x15:ident
+    ) => {{
+        $x0 = _mm512_add_epi32($x0, $o0);
+        $x1 = _mm512_add_epi32($x1, $o1);
+        $x2 = _mm512_add_epi32($x2, $o2);
+        $x3 = _mm512_add_epi32($x3, $o3);
+        $x4 = _mm512_add_epi32($x4, $o4);
+        $x5 = _mm512_add_epi32($x5, $o5);
+        $x6 = _mm512_add_epi32($x6, $o6);
+        $x7 = _mm512_add_epi32($x7, $o7);
+        $x8 = _mm512_add_epi32($x8, $o8);
+        $x9 = _mm512_add_epi32($x9, $o9);
+        $x10 = _mm512_add_epi32($x10, $o10);
+        $x11 = _mm512_add_epi32($x11, $o11);
+        $x12 = _mm512_add_epi32($x12, $o12);
+        $x13 = _mm512_add_epi32($x13, $o13);
+        $x14 = _mm512_add_epi32($x14, $o14);
+        $x15 = _mm512_add_epi32($x15, $o15);
+        tr4z!($x0, $x1, $x2, $x3);
+        tr4z!($x4, $x5, $x6, $x7);
+        tr4z!($x8, $x9, $x10, $x11);
+        tr4z!($x12, $x13, $x14, $x15);
+        let buf = $buf;
+        let raw: bool = $raw;
+        macro_rules! store_blk17 {
+            ($idx: expr,$ks: expr) => {{
+                let ks = $ks;
+                let p = buf.add($idx * BLOCK);
+                if raw {
+                    _mm512_storeu_si512(p.cast(), ks);
+                } else {
+                    _mm512_storeu_si512(
+                        p.cast(),
+                        _mm512_xor_si512(_mm512_loadu_si512(p.cast()), ks),
+                    );
+                }
+            }};
+        }
+        macro_rules! lane_group {
+            ($j: expr,$a: ident,$b: ident,$c: ident,$d: ident) => {{
+                let p01_0 = _mm512_shuffle_i32x4::<0x44>($a, $b);
+                let p01_1 = _mm512_shuffle_i32x4::<0xee>($a, $b);
+                let p23_0 = _mm512_shuffle_i32x4::<0x44>($c, $d);
+                let p23_1 = _mm512_shuffle_i32x4::<0xee>($c, $d);
+                store_blk17!($j, _mm512_shuffle_i32x4::<0x88>(p01_0, p23_0));
+                store_blk17!($j + 4, _mm512_shuffle_i32x4::<0xdd>(p01_0, p23_0));
+                store_blk17!($j + 8, _mm512_shuffle_i32x4::<0x88>(p01_1, p23_1));
+                store_blk17!($j + 12, _mm512_shuffle_i32x4::<0xdd>(p01_1, p23_1));
+            }};
+        }
+        lane_group!(0, $x0, $x4, $x8, $x12);
+        lane_group!(1, $x1, $x5, $x9, $x13);
+        lane_group!(2, $x2, $x6, $x10, $x14);
+        lane_group!(3, $x3, $x7, $x11, $x15);
+    }};
+}
+
+/// Partial 16-block store from broadcast originals: writes `nfull` whole
+/// blocks plus a `k`-byte masked partial block (if `k > 0`); `$raw` stores
+/// keystream instead of XORing. Used by the final 9..=16-block direct batch.
+macro_rules! emit16p {
+    (
+        $buf:expr,
+        $nfull:expr,
+        $k:expr,
+        $raw:expr,
+        $o0:ident,
+        $o1:ident,
+        $o2:ident,
+        $o3:ident,
+        $o4:ident,
+        $o5:ident,
+        $o6:ident,
+        $o7:ident,
+        $o8:ident,
+        $o9:ident,
+        $o10:ident,
+        $o11:ident,
+        $o12:ident,
+        $o13:ident,
+        $o14:ident,
+        $o15:ident,
+        $x0:ident,
+        $x1:ident,
+        $x2:ident,
+        $x3:ident,
+        $x4:ident,
+        $x5:ident,
+        $x6:ident,
+        $x7:ident,
+        $x8:ident,
+        $x9:ident,
+        $x10:ident,
+        $x11:ident,
+        $x12:ident,
+        $x13:ident,
+        $x14:ident,
+        $x15:ident
+    ) => {{
+        $x0 = _mm512_add_epi32($x0, $o0);
+        $x1 = _mm512_add_epi32($x1, $o1);
+        $x2 = _mm512_add_epi32($x2, $o2);
+        $x3 = _mm512_add_epi32($x3, $o3);
+        $x4 = _mm512_add_epi32($x4, $o4);
+        $x5 = _mm512_add_epi32($x5, $o5);
+        $x6 = _mm512_add_epi32($x6, $o6);
+        $x7 = _mm512_add_epi32($x7, $o7);
+        $x8 = _mm512_add_epi32($x8, $o8);
+        $x9 = _mm512_add_epi32($x9, $o9);
+        $x10 = _mm512_add_epi32($x10, $o10);
+        $x11 = _mm512_add_epi32($x11, $o11);
+        $x12 = _mm512_add_epi32($x12, $o12);
+        $x13 = _mm512_add_epi32($x13, $o13);
+        $x14 = _mm512_add_epi32($x14, $o14);
+        $x15 = _mm512_add_epi32($x15, $o15);
+        tr4z!($x0, $x1, $x2, $x3);
+        tr4z!($x4, $x5, $x6, $x7);
+        tr4z!($x8, $x9, $x10, $x11);
+        tr4z!($x12, $x13, $x14, $x15);
+        let buf = $buf;
+        let n = $nfull;
+        let k = $k;
+        let raw: bool = $raw;
+        macro_rules! store_blk16 {
+            ($idx: expr,$ks: expr) => {{
+                let ks = $ks;
+                let i: usize = $idx;
+                let p = buf.add(i * BLOCK);
+                if i < n {
+                    if raw {
+                        _mm512_storeu_si512(p.cast(), ks);
+                    } else {
+                        _mm512_storeu_si512(
+                            p.cast(),
+                            _mm512_xor_si512(_mm512_loadu_si512(p.cast()), ks),
+                        );
+                    }
+                } else if i == n && k > 0 {
+                    let m = ((1u64 << k) - 1) as __mmask64;
+                    if raw {
+                        _mm512_mask_storeu_epi8(p.cast(), m, ks);
+                    } else {
                         _mm512_mask_storeu_epi8(
                             p.cast(),
                             m,
-                            _mm512_xor_si512(_mm512_loadu_si512(p.cast()), block),
+                            _mm512_xor_si512(_mm512_loadu_si512(p.cast()), ks),
                         );
                     }
                 }
             }};
         }
-        emitk!(0, 0, $x0, $x4, $x8, $x12);
-        emitk!(1, 0, $x1, $x5, $x9, $x13);
-        emitk!(2, 0, $x2, $x6, $x10, $x14);
-        emitk!(3, 0, $x3, $x7, $x11, $x15);
-        emitk!(4, 1, $x0, $x4, $x8, $x12);
-        emitk!(5, 1, $x1, $x5, $x9, $x13);
-        emitk!(6, 1, $x2, $x6, $x10, $x14);
-        emitk!(7, 1, $x3, $x7, $x11, $x15);
-        emitk!(8, 2, $x0, $x4, $x8, $x12);
-        emitk!(9, 2, $x1, $x5, $x9, $x13);
-        emitk!(10, 2, $x2, $x6, $x10, $x14);
-        emitk!(11, 2, $x3, $x7, $x11, $x15);
-        emitk!(12, 3, $x0, $x4, $x8, $x12);
-        emitk!(13, 3, $x1, $x5, $x9, $x13);
-        emitk!(14, 3, $x2, $x6, $x10, $x14);
-        emitk!(15, 3, $x3, $x7, $x11, $x15);
+        macro_rules! lane_group_p {
+            ($j: expr,$a: ident,$b: ident,$c: ident,$d: ident) => {{
+                let p01_0 = _mm512_shuffle_i32x4::<0x44>($a, $b);
+                let p01_1 = _mm512_shuffle_i32x4::<0xee>($a, $b);
+                let p23_0 = _mm512_shuffle_i32x4::<0x44>($c, $d);
+                let p23_1 = _mm512_shuffle_i32x4::<0xee>($c, $d);
+                store_blk16!($j, _mm512_shuffle_i32x4::<0x88>(p01_0, p23_0));
+                store_blk16!($j + 4, _mm512_shuffle_i32x4::<0xdd>(p01_0, p23_0));
+                store_blk16!($j + 8, _mm512_shuffle_i32x4::<0x88>(p01_1, p23_1));
+                store_blk16!($j + 12, _mm512_shuffle_i32x4::<0xdd>(p01_1, p23_1));
+            }};
+        }
+        lane_group_p!(0, $x0, $x4, $x8, $x12);
+        lane_group_p!(1, $x1, $x5, $x9, $x13);
+        lane_group_p!(2, $x2, $x6, $x10, $x14);
+        lane_group_p!(3, $x3, $x7, $x11, $x15);
     }};
 }
 
@@ -1840,7 +2311,7 @@ macro_rules! emit16k {
 /// Advances the counter by the blocks actually stored.
 #[target_feature(enable = "avx512f")]
 #[inline(never)]
-unsafe fn seal_direct_k1(
+unsafe fn seal_direct_k1<const RAW: bool>(
     state: &mut State,
     msg: *mut u8,
     key64: &mut [u8; 64],
@@ -1889,42 +2360,29 @@ unsafe fn seal_direct_k1(
         x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
     );
     emit16k!(
-        msg, key64, bcast, ctr, n1, k1, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13,
-        x14, x15
+        msg, key64, bcast, ctr, n1, k1, RAW, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12,
+        x13, x14, x15
     );
 }
 
-/// Whole-message fused seal for the IFMA tier (requires AVX-512F+VL+IFMA).
-///
-/// Two kernel shapes cover the band (measured on Zen 4, where 512-bit ops
-/// are double-pumped and quads beat zmm per block at small counts):
-///
-/// - ≤ 448 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
-///   blocks) above — block 0 yields the key, blocks 1..N (+ masked partial) the message.
-/// - ≤ 960 B: one word-major zmm batch (16 blocks) via [`seal_direct_k1`] — the wider batch
-///   amortizes its shuffle-free rounds from ~9 blocks on.
-///
-/// Either way the whole cipher is ONE pass (the generic prologue's separate
-/// 2-block key kernel disappears) and the MAC — with no ciphertext lag to
-/// interleave against on this band — folds through the wide absorb path
-/// right after the kernel.
-///
-/// Engine contract: `SMALL_MAX < len <= 15·BLOCK` (192 < len ≤ 960).
+/// Whole-message direct cipher: derives the Poly1305 one-time key from
+/// block 0 and encrypts/keystreams the message blocks in one pass (quad
+/// batch ≤ 448 B, 16-block word-major zmm batch above). `RAW` selects raw
+/// keystream stores into `out` (open: MAC reads pristine ciphertext first)
+/// instead of in-place XOR (seal).
 #[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
 #[inline(never)]
-pub(crate) unsafe fn seal_direct(
+unsafe fn direct_cipher<const RAW: bool>(
     state: &mut State,
-    aad: &[u8],
-    msg: *mut u8,
+    out: *mut u8,
     len: usize,
-    tag_out: &mut [u8; 16],
+    key32: &mut [u8; 32],
 ) {
     debug_assert!(len > crate::aead::SMALL_MAX);
     debug_assert!(len <= 15 * BLOCK);
     let nfull = len / BLOCK; // 4..=15 whole message blocks
     let k = len % BLOCK;
 
-    let mut key32 = [0u8; 32];
     if len <= 7 * BLOCK {
         // Quad batch: blocks 0..8 (key + up to 7 message blocks). Messages
         // ≤ 320 B need ≤ 6 blocks — `rounds3` skips the 4th quad's rounds.
@@ -1972,18 +2430,64 @@ pub(crate) unsafe fn seal_direct(
         for i in 0..nfull {
             let b = i + 1;
             let (a, bb, c, d) = quads[b / 2];
-            unsafe { store_blk(msg, i, a, bb, c, d, b % 2, BLOCK) };
+            unsafe {
+                if RAW {
+                    store_blk_raw(out, i, a, bb, c, d, b % 2, BLOCK);
+                } else {
+                    store_blk(out, i, a, bb, c, d, b % 2, BLOCK);
+                }
+            }
         }
         if k > 0 {
             let b = nfull + 1;
             let (a, bb, c, d) = quads[b / 2];
-            unsafe { store_blk(msg, nfull, a, bb, c, d, b % 2, k) };
+            unsafe {
+                if RAW {
+                    store_blk_raw(out, nfull, a, bb, c, d, b % 2, k);
+                } else {
+                    store_blk(out, nfull, a, bb, c, d, b % 2, k);
+                }
+            }
         }
     } else {
         let mut key64 = [0u8; 64];
-        unsafe { seal_direct_k1(state, msg, &mut key64, nfull, k) };
+        unsafe { seal_direct_k1::<RAW>(state, out, &mut key64, nfull, k) };
         key32.copy_from_slice(&key64[..32]);
     }
+}
+
+/// Whole-message fused seal for the IFMA tier (requires AVX-512F+VL+IFMA).
+///
+/// Two kernel shapes cover the single-pass band (measured on Zen 4, where
+/// 512-bit ops are double-pumped and quads beat zmm per block at small
+/// counts):
+///
+/// - ≤ 448 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
+///   blocks) above — block 0 yields the key, blocks 1..N (+ masked partial) the message.
+/// - ≤ 960 B: one word-major zmm batch (16 blocks) via [`seal_direct_k1`] — the wider batch
+///   amortizes its shuffle-free rounds from ~9 blocks on.
+///
+/// Longer messages up to [`DIRECT_WIDE_MAX`] delegate to [`direct_wide`]
+/// (kernel 1 then fused 16-block zmm batches with a fused quad tail).
+/// Either way the generic prologue's separate 2-block key kernel disappears
+/// and the MAC folds through the wide absorb path.
+///
+/// Engine contract: `SMALL_MAX < len <= DIRECT_WIDE_MAX` (192 < len ≤ 8192).
+#[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
+#[inline(never)]
+pub(crate) unsafe fn seal_direct(
+    state: &mut State,
+    aad: &[u8],
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    debug_assert!(len > crate::aead::SMALL_MAX && len <= DIRECT_WIDE_MAX);
+    if len > 15 * BLOCK {
+        return unsafe { direct_wide::<false>(state, aad, msg, msg, len, tag_out) };
+    }
+    let mut key32 = [0u8; 32];
+    unsafe { direct_cipher::<false>(state, msg, len, &mut key32) };
 
     let mut poly_slot =
         core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
@@ -1999,6 +2503,586 @@ pub(crate) unsafe fn seal_direct(
     }
     unsafe { poly.update_tail(core::slice::from_raw_parts(msg.add(s), len - s)) };
     unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
+}
+
+/// Whole-message fused open for the IFMA tier (requires AVX-512F+VL+IFMA).
+/// Mirrors [`seal_direct`] over the same length band: one direct cipher pass
+/// writes raw keystream to a stack buffer, the MAC sweeps the pristine
+/// ciphertext, and the xor lands last. Saves the generic prologue's key
+/// kernel plus the medium ladder on 193..=960 B opens; longer messages up to
+/// [`DIRECT_WIDE_MAX`] delegate to [`direct_wide`].
+///
+/// Engine contract: `SMALL_MAX < len <= DIRECT_WIDE_MAX` (192 < len ≤ 8192).
+#[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
+#[inline(never)]
+pub(crate) unsafe fn open_direct(
+    state: &mut State,
+    aad: &[u8],
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    debug_assert!(len > crate::aead::SMALL_MAX && len <= DIRECT_WIDE_MAX);
+    if len > 32 * BLOCK {
+        return unsafe { open_direct_wide::<DIRECT_WIDE_MAX>(state, aad, msg, len, tag_out) };
+    }
+    if len > 15 * BLOCK {
+        return unsafe { open_direct_wide::<{ 32 * BLOCK }>(state, aad, msg, len, tag_out) };
+    }
+    let mut ks = core::mem::MaybeUninit::<[u8; 15 * BLOCK]>::uninit();
+    let mut key32 = [0u8; 32];
+    unsafe { direct_cipher::<true>(state, ks.as_mut_ptr().cast(), len, &mut key32) };
+    // SAFETY: direct_cipher wrote the first `len` bytes of `ks`.
+    let ks = unsafe { &*ks.as_ptr() };
+
+    let mut poly_slot =
+        core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
+    // SAFETY: callers reached this through the ifma entry points.
+    unsafe { crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad) };
+    let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
+
+    let m = poly.pending_blocks();
+    let s = (4 - m % 4) % 4 * 16;
+    if s > 0 {
+        unsafe { poly.update(core::slice::from_raw_parts(msg, s)) };
+    }
+    unsafe { poly.update_tail(core::slice::from_raw_parts(msg.add(s), len - s)) };
+    // XOR after the MAC read pristine ciphertext; overlap it with finalize.
+    unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), &ks[..len]) };
+    unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
+}
+
+/// Fused 16-block zmm batches with a runtime MAC-round count (0..=8).
+///
+/// Emits full 1024-byte batches plus one final 9..=16-block partial batch
+/// at `out.add(off)` (`RAW` stores keystream instead of XORing) from the
+/// current counter and weaves up to eight IFMA MAC windows per batch at
+/// `mac.add(poly_off)`. Seal bounds the MAC to written ciphertext (`off`);
+/// open reads pristine ciphertext (`len`). Returns with ≤ 8 blocks left.
+/// Caller contract: `off` and `poly_off` 64-byte aligned, cache empty.
+#[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
+#[inline(never)]
+unsafe fn fused16_run<const RAW: bool>(
+    state: &mut State,
+    out: *mut u8,
+    mac: *const u8,
+    mut off: usize,
+    mut poly_off: usize,
+    len: usize,
+    poly: &mut crate::poly1305::ifma::IfmaPoly,
+) -> (usize, usize) {
+    use crate::poly1305::ifma::{load8, mul_reduce};
+    poly.ensure_stream();
+    let (mut h0, mut h1, mut h2) = (poly.h0, poly.h1, poly.h2);
+    let (ra, rb, rc) = poly.r8_limbs();
+    let (r0, r1, r2, s1, s2) = (
+        _mm512_set1_epi64(ra as i64),
+        _mm512_set1_epi64(rb as i64),
+        _mm512_set1_epi64(rc as i64),
+        _mm512_set1_epi64((20 * rb) as i64),
+        _mm512_set1_epi64((20 * rc) as i64),
+    );
+    let w = state.words;
+    let bcast = |i: usize| _mm512_set1_epi32(w[i] as i32);
+    let (o0, o1, o2, o3) = (bcast(0), bcast(1), bcast(2), bcast(3));
+    let (o4, o5, o6, o7) = (bcast(4), bcast(5), bcast(6), bcast(7));
+    let (o8, o9, o10, o11) = (bcast(8), bcast(9), bcast(10), bcast(11));
+    let (o13, o14, o15) = (bcast(13), bcast(14), bcast(15));
+    let mut ctr = _mm512_add_epi32(
+        bcast(12),
+        _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    );
+    let sixteen = _mm512_set1_epi32(16);
+    let mut advanced = 0u32;
+
+    loop {
+        let rem = len - off;
+        if rem <= 512 {
+            break;
+        }
+        let full = rem >= 1024;
+        let nfull = if full {
+            16
+        } else {
+            rem / BLOCK
+        };
+        let k = if full {
+            0
+        } else {
+            rem % BLOCK
+        };
+        let blocks = if full {
+            16usize
+        } else {
+            nfull + usize::from(k > 0)
+        };
+        let avail = if RAW {
+            len - poly_off
+        } else {
+            off - poly_off
+        };
+        let rounds = (avail / 128).min(8);
+        let mut pptr = mac.add(poly_off);
+        reload16!(
+            o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, ctr, o13, o14, o15, x0, x1, x2, x3,
+            x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        macro_rules! pr {
+            () => {{
+                let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+                let (t0, t1, t2) = load8(pptr, pptr.add(64));
+                h0 = _mm512_add_epi64(g0, t0);
+                h1 = _mm512_add_epi64(g1, t1);
+                h2 = _mm512_add_epi64(g2, t2);
+                pptr = pptr.add(128);
+            }};
+        }
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 0 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 1 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 2 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 3 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 4 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 5 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 6 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        if rounds > 7 {
+            pr!();
+        }
+        sched_fence!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, h0, h1, h2
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        dr16!(
+            x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+        );
+        let _ = pptr;
+        if full {
+            emit16x!(
+                out.add(off),
+                RAW,
+                o0,
+                o1,
+                o2,
+                o3,
+                o4,
+                o5,
+                o6,
+                o7,
+                o8,
+                o9,
+                o10,
+                o11,
+                ctr,
+                o13,
+                o14,
+                o15,
+                x0,
+                x1,
+                x2,
+                x3,
+                x4,
+                x5,
+                x6,
+                x7,
+                x8,
+                x9,
+                x10,
+                x11,
+                x12,
+                x13,
+                x14,
+                x15
+            );
+        } else {
+            emit16p!(
+                out.add(off),
+                nfull,
+                k,
+                RAW,
+                o0,
+                o1,
+                o2,
+                o3,
+                o4,
+                o5,
+                o6,
+                o7,
+                o8,
+                o9,
+                o10,
+                o11,
+                ctr,
+                o13,
+                o14,
+                o15,
+                x0,
+                x1,
+                x2,
+                x3,
+                x4,
+                x5,
+                x6,
+                x7,
+                x8,
+                x9,
+                x10,
+                x11,
+                x12,
+                x13,
+                x14,
+                x15
+            );
+        }
+        off += if full {
+            1024
+        } else {
+            rem
+        };
+        poly_off += 128 * rounds;
+        advanced = advanced.wrapping_add(blocks as u32);
+        if !full {
+            break;
+        }
+        ctr = _mm512_add_epi32(ctr, sixteen);
+    }
+    state.advance(advanced);
+    poly.h0 = h0;
+    poly.h1 = h1;
+    poly.h2 = h2;
+    (off, poly_off)
+}
+
+/// Whole-message direct path for `32·BLOCK < len <= DIRECT_WIDE_MAX`.
+///
+/// Kernel 1 derives the one-time key and the first 15 message blocks in one
+/// zmm pass; [`fused16_run`] covers the rest in 16-block batches with woven
+/// IFMA rounds, then a quad tail finishes the last < 1024 bytes. `OPEN`
+/// writes raw keystream into `out_base` and keeps `msg` pristine for the
+/// MAC; seal XORs in place (`out_base == msg`).
+#[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
+#[inline(never)]
+unsafe fn direct_wide<const OPEN: bool>(
+    state: &mut State,
+    aad: &[u8],
+    out_base: *mut u8,
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    use crate::poly1305::ifma::{IfmaPoly, load8, mul_reduce};
+    debug_assert!(len > 15 * BLOCK);
+    debug_assert!(len <= DIRECT_WIDE_MAX);
+
+    let mut key64 = [0u8; 64];
+    unsafe { seal_direct_k1::<OPEN>(state, out_base, &mut key64, 15, 0) };
+    let mut key32 = [0u8; 32];
+    key32.copy_from_slice(&key64[..32]);
+
+    let mut poly_slot = core::mem::MaybeUninit::<crate::poly1305::Poly<IfmaPoly>>::uninit();
+    // SAFETY: callers reached this through the ifma entry points.
+    unsafe { crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad) };
+    let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
+
+    // Absorb the AAD-shift window and pair/drain the cache so wide rounds
+    // start on an empty cache.
+    let m = poly.pending_blocks();
+    let s = (4 - m % 4) % 4 * 16;
+    if s > 0 {
+        unsafe { poly.update(core::slice::from_raw_parts(msg, s)) };
+    }
+    let mut poly_off = s;
+    match poly.pending_blocks() {
+        8 => unsafe { poly.absorb_blocks(&[]) },
+        4 => unsafe {
+            poly.absorb_blocks(core::slice::from_raw_parts(msg.add(poly_off), 64));
+            poly_off += 64;
+        },
+        _ => {},
+    }
+
+    let mut off = 15 * BLOCK;
+    if len - off > 512 {
+        let (no, np) = unsafe {
+            fused16_run::<OPEN>(state, out_base, msg, off, poly_off, len, poly.inner_mut())
+        };
+        off = no;
+        poly_off = np;
+    }
+
+    let (mut h0, mut h1, mut h2, r0, r1, r2, s1, s2) = {
+        let p = poly.inner_mut();
+        p.ensure_stream();
+        let (ra, rb, rc) = p.r8_limbs();
+        (
+            p.h0,
+            p.h1,
+            p.h2,
+            _mm512_set1_epi64(ra as i64),
+            _mm512_set1_epi64(rb as i64),
+            _mm512_set1_epi64(rc as i64),
+            _mm512_set1_epi64((20 * rb) as i64),
+            _mm512_set1_epi64((20 * rc) as i64),
+        )
+    };
+    let v = rows(state);
+    let mut pptr = msg;
+    macro_rules! pr {
+        () => {{
+            let (g0, g1, g2) = mul_reduce(h0, h1, h2, r0, r1, r2, s1, s2);
+            let (t0, t1, t2) = load8(pptr, pptr.add(64));
+            h0 = _mm512_add_epi64(g0, t0);
+            h1 = _mm512_add_epi64(g1, t1);
+            h2 = _mm512_add_epi64(g2, t2);
+            pptr = pptr.add(128);
+        }};
+    }
+    while off < len {
+        let rem = len - off;
+        let full = rem / BLOCK;
+        let k = rem % BLOCK;
+        if full + usize::from(k > 0) <= 4 {
+            break;
+        }
+        let nfull = full.min(8);
+        let kb = if full < 8 {
+            k
+        } else {
+            0
+        };
+        let emitted = nfull + usize::from(kb > 0);
+        let lag = if OPEN {
+            len - poly_off
+        } else {
+            off - poly_off
+        };
+        let rounds = (lag / 128).min((len - poly_off) / 128).min(8);
+        let base = state.words[12];
+        let od0 = ctr_row(state, base, 0);
+        let od1 = ctr_row(state, base, 1);
+        let od2 = ctr_row(state, base, 2);
+        let od3 = ctr_row(state, base, 3);
+        state.words[12] = base.wrapping_add(emitted as u32);
+        pptr = msg.add(poly_off);
+        let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], od0);
+        let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], od1);
+        let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], od2);
+        let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], od3);
+        rounds8_fused!(
+            rounds, v[0], v[1], v[2], pr, od0, od1, od2, od3, a0, b0, c0, d0, a1, b1, c1, d1, a2,
+            b2, c2, d2, a3, b3, c3, d3
+        );
+        emit_partial::<OPEN>(
+            out_base.add(off),
+            nfull,
+            kb,
+            a0,
+            b0,
+            c0,
+            d0,
+            a1,
+            b1,
+            c1,
+            d1,
+            a2,
+            b2,
+            c2,
+            d2,
+            a3,
+            b3,
+            c3,
+            d3,
+        );
+        off += nfull * BLOCK + kb;
+        poly_off += 128 * rounds;
+    }
+    let _ = pptr;
+
+    if off < len {
+        let rem = len - off;
+        let blocks = rem.div_ceil(BLOCK);
+        let k = rem % BLOCK;
+        let base = state.words[12];
+        let out = out_base.add(off);
+        let avail = if OPEN {
+            len - poly_off
+        } else {
+            off - poly_off
+        };
+        let rounds = (avail / 128).min((len - poly_off) / 128).min(8);
+        pptr = msg.add(poly_off);
+        if blocks <= 2 {
+            let ctr = ctr_row(state, base, 0);
+            let (mut a, mut b, mut c, mut d) = (v[0], v[1], v[2], ctr);
+            rounds_k_fused!(rounds, v[0], v[1], v[2], pr, (a, b, c, d, ctr));
+            for i in 0..blocks {
+                let kk = if i + 1 == blocks && k > 0 {
+                    k
+                } else {
+                    BLOCK
+                };
+                if OPEN {
+                    unsafe { store_blk_raw(out, i, a, b, c, d, i % 2, kk) };
+                } else {
+                    unsafe { store_blk(out, i, a, b, c, d, i % 2, kk) };
+                }
+            }
+        } else {
+            let ctr0 = ctr_row(state, base, 0);
+            let ctr1 = ctr_row(state, base, 1);
+            let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctr0);
+            let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctr1);
+            rounds_k_fused!(
+                rounds,
+                v[0],
+                v[1],
+                v[2],
+                pr,
+                (a0, b0, c0, d0, ctr0),
+                (a1, b1, c1, d1, ctr1)
+            );
+            for i in 0..blocks {
+                let (a, b, c, d) = if i < 2 {
+                    (a0, b0, c0, d0)
+                } else {
+                    (a1, b1, c1, d1)
+                };
+                let kk = if i + 1 == blocks && k > 0 {
+                    k
+                } else {
+                    BLOCK
+                };
+                if OPEN {
+                    unsafe { store_blk_raw(out, i, a, b, c, d, i % 2, kk) };
+                } else {
+                    unsafe { store_blk(out, i, a, b, c, d, i % 2, kk) };
+                }
+            }
+        }
+        state.words[12] = base.wrapping_add(blocks as u32);
+        poly_off += 128 * rounds;
+        off = len;
+    }
+    let _ = pptr;
+    let _ = off;
+
+    {
+        let p = poly.inner_mut();
+        p.h0 = h0;
+        p.h1 = h1;
+        p.h2 = h2;
+    }
+    if poly_off < len {
+        unsafe {
+            poly.update_tail(core::slice::from_raw_parts(
+                msg.add(poly_off),
+                len - poly_off,
+            ));
+        }
+    }
+    if OPEN {
+        // SAFETY: the caller's stack buffer holds `len` keystream bytes.
+        let ks = unsafe { core::slice::from_raw_parts(out_base, len) };
+        unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), ks) };
+    }
+    unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
+}
+
+/// Direct wide open entry: owns the keystream stack buffer for [`direct_wide`].
+#[target_feature(enable = "avx512f,avx512vl,avx512ifma")]
+#[inline(never)]
+unsafe fn open_direct_wide<const N: usize>(
+    state: &mut State,
+    aad: &[u8],
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    let mut ks = core::mem::MaybeUninit::<[u8; N]>::uninit();
+    unsafe { direct_wide::<true>(state, aad, ks.as_mut_ptr().cast(), msg, len, tag_out) };
 }
 
 /// Single-block (64-byte) kernel in XMM registers.

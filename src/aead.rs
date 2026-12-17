@@ -157,11 +157,10 @@ pub(crate) trait Ops {
     /// Largest message the backend's whole-message fused seal
     /// ([`Ops::seal_direct`]) handles; 0 = unsupported. When set and the
     /// message fits, the engine skips its generic prologue entirely: one
-    /// (two, past ~1 KiB) wide kernel derives the Poly1305 one-time key AND
-    /// encrypts, collapsing the separate key kernel + medium batch kernels
-    /// into a single pass — the sub-2 KiB messages otherwise pay two
-    /// serialized kernel launches and a fully serial MAC (no ciphertext
-    /// lag exists to interleave against).
+    /// wide kernel derives the Poly1305 one-time key AND encrypts the first
+    /// blocks, and the remaining blocks run as fused cipher+MAC batches.
+    /// This collapses the separate key kernel + medium ladder that smaller
+    /// messages would otherwise pay with no ciphertext lag to overlap.
     const DIRECT_SEAL_MAX: usize = 0;
 
     /// Whole-message fused seal. Only called when
@@ -170,6 +169,22 @@ pub(crate) trait Ops {
     /// stored. Default: no-op (never called).
     #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn seal_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
+        let _ = (state, aad, msg, tag_out);
+    }
+
+    /// Largest message the backend's whole-message fused open
+    /// ([`Ops::open_direct`]) handles; 0 = unsupported. Mirrors
+    /// [`Ops::DIRECT_SEAL_MAX`]: the first kernel derives the key and
+    /// produces raw keystream, so the MAC reads pristine ciphertext before
+    /// the xor.
+    const DIRECT_OPEN_MAX: usize = 0;
+
+    /// Whole-message fused open. Only called when
+    /// `msg.len() <= DIRECT_OPEN_MAX` (and `DIRECT_OPEN_MAX > 0`); must
+    /// write the computed tag into `tag_out` and advance the counter by the
+    /// blocks consumed. Default: no-op (never called).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn open_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
         let _ = (state, aad, msg, tag_out);
     }
 }
@@ -279,6 +294,13 @@ pub(crate) unsafe fn finish_tag<B: crate::poly1305::Backend>(
     lengths[..8].copy_from_slice(&(aad_len as u64).to_le_bytes());
     lengths[8..].copy_from_slice(&(ct_len as u64).to_le_bytes());
     poly.update(&lengths);
+    // A full 8-block IFMA cache (exactly 8 pending blocks) would otherwise
+    // fold scalar-side inside finalize; an empty `absorb_blocks` drains it
+    // through the wide 8-lane round instead. Guarded to sizes past the
+    // small-path band, where wide rounds already built the power table.
+    if ct_len > SMALL_MAX && poly.pending_blocks() == 8 {
+        unsafe { poly.absorb_blocks(&[]) };
+    }
     poly.finalize_into(out);
 }
 
@@ -380,13 +402,17 @@ unsafe fn process<O: Ops, const SEAL: bool>(
             return;
         }
 
-        // ── Whole-message direct seal ──
+        // ── Whole-message direct seal/open ──
         // Backends with a dedicated kernel family (16-block batches from
         // counter 0, key extraction included) handle the entire message in
         // one or two passes; the generic prologue's separate 2-block key
         // kernel + medium batches would serialize instead.
         if SEAL && O::DIRECT_SEAL_MAX > 0 && msg.len() <= O::DIRECT_SEAL_MAX {
             O::seal_direct(state, aad, msg, tag_out);
+            return;
+        }
+        if !SEAL && O::DIRECT_OPEN_MAX > 0 && msg.len() <= O::DIRECT_OPEN_MAX {
+            O::open_direct(state, aad, msg, tag_out);
             return;
         }
 

@@ -148,6 +148,12 @@ pub(crate) unsafe fn load8(lo: *const u8, hi: *const u8) -> (__m512i, __m512i, _
 /// the partial reduction (carry at 44/44/42, ≥2^130 wraps ×5). Per lane the
 /// product is `Dlo + (Dhi << 52)`, so the carry out of limb j is
 /// `(Dlo >> w) + (Dhi << (52 - w))`.
+///
+/// Limbs are accumulated and reduced one at a time (2 live accumulators
+/// instead of 6): the fused loops keep the 16-block ChaCha state in zmm
+/// registers, and a 6-accumulator schedule spilled state to the stack every
+/// round. The three limb chains are independent, so out-of-order execution
+/// still overlaps them.
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn mul_reduce(
@@ -162,39 +168,45 @@ pub(crate) unsafe fn mul_reduce(
 ) -> (__m512i, __m512i, __m512i) {
     unsafe {
         let z = _mm512_setzero_si512();
+        let m44 = _mm512_set1_epi64(M44 as i64);
+        let m42 = _mm512_set1_epi64(M42 as i64);
+
         let d0lo = _mm512_madd52lo_epu64(z, h0, r0);
         let d0lo = _mm512_madd52lo_epu64(d0lo, h1, s2);
         let d0lo = _mm512_madd52lo_epu64(d0lo, h2, s1);
-        let d1lo = _mm512_madd52lo_epu64(z, h0, r1);
-        let d1lo = _mm512_madd52lo_epu64(d1lo, h1, r0);
-        let d1lo = _mm512_madd52lo_epu64(d1lo, h2, s2);
-        let d2lo = _mm512_madd52lo_epu64(z, h0, r2);
-        let d2lo = _mm512_madd52lo_epu64(d2lo, h1, r1);
-        let d2lo = _mm512_madd52lo_epu64(d2lo, h2, r0);
         let d0hi = _mm512_madd52hi_epu64(z, h0, r0);
         let d0hi = _mm512_madd52hi_epu64(d0hi, h1, s2);
         let d0hi = _mm512_madd52hi_epu64(d0hi, h2, s1);
+        let d0hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d0hi), _mm512_srli_epi64::<44>(d0lo));
+        let h0n = _mm512_and_si512(d0lo, m44);
+
+        let d1lo = _mm512_madd52lo_epu64(z, h0, r1);
+        let d1lo = _mm512_madd52lo_epu64(d1lo, h1, r0);
+        let d1lo = _mm512_madd52lo_epu64(d1lo, h2, s2);
+        let d1lo = _mm512_add_epi64(d1lo, d0hi);
         let d1hi = _mm512_madd52hi_epu64(z, h0, r1);
         let d1hi = _mm512_madd52hi_epu64(d1hi, h1, r0);
         let d1hi = _mm512_madd52hi_epu64(d1hi, h2, s2);
+        let d1hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d1hi), _mm512_srli_epi64::<44>(d1lo));
+        let h1n = _mm512_and_si512(d1lo, m44);
+
+        let d2lo = _mm512_madd52lo_epu64(z, h0, r2);
+        let d2lo = _mm512_madd52lo_epu64(d2lo, h1, r1);
+        let d2lo = _mm512_madd52lo_epu64(d2lo, h2, r0);
+        let d2lo = _mm512_add_epi64(d2lo, d1hi);
         let d2hi = _mm512_madd52hi_epu64(z, h0, r2);
         let d2hi = _mm512_madd52hi_epu64(d2hi, h1, r1);
         let d2hi = _mm512_madd52hi_epu64(d2hi, h2, r0);
-
-        let m44 = _mm512_set1_epi64(M44 as i64);
-        let d0hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d0hi), _mm512_srli_epi64::<44>(d0lo));
-        let h0 = _mm512_and_si512(d0lo, m44);
-        let d1lo = _mm512_add_epi64(d1lo, d0hi);
-        let d1hi = _mm512_add_epi64(_mm512_slli_epi64::<8>(d1hi), _mm512_srli_epi64::<44>(d1lo));
-        let h1 = _mm512_and_si512(d1lo, m44);
-        let d2lo = _mm512_add_epi64(d2lo, d1hi);
         let d2hi = _mm512_add_epi64(_mm512_slli_epi64::<10>(d2hi), _mm512_srli_epi64::<42>(d2lo));
-        let h2 = _mm512_and_si512(d2lo, _mm512_set1_epi64(M42 as i64));
-        let h0 = _mm512_add_epi64(h0, d2hi);
-        let h0 = _mm512_add_epi64(h0, _mm512_slli_epi64::<2>(d2hi));
-        let h1 = _mm512_add_epi64(h1, _mm512_srli_epi64::<44>(h0));
-        let h0 = _mm512_and_si512(h0, m44);
-        (h0, h1, h2)
+        let h2n = _mm512_and_si512(d2lo, m42);
+
+        // Wrap carry `d2hi = D2 >> 42 < 2^48`, so `5 * d2hi < 2^52`
+        // fits one `vpmadd52luq` lane; replaces shift + two adds.
+        let five = _mm512_set1_epi64(5);
+        let h0n = _mm512_madd52lo_epu64(h0n, d2hi, five);
+        let h1n = _mm512_add_epi64(h1n, _mm512_srli_epi64::<44>(h0n));
+        let h0n = _mm512_and_si512(h0n, m44);
+        (h0n, h1n, h2n)
     }
 }
 
@@ -341,11 +353,11 @@ impl IfmaPoly {
                     let mut ptr = blocks.as_ptr();
                     let mut left = blocks.len();
                     while left >= 128 {
+                        let (g0, g1, g2) = mul_reduce(h0, h1, h2, p.0, p.1, p.2, p.3, p.4);
                         let (t0, t1, t2) = load8(ptr, ptr.add(64));
-                        (h0, h1, h2) = mul_reduce(h0, h1, h2, p.0, p.1, p.2, p.3, p.4);
-                        h0 = _mm512_add_epi64(h0, t0);
-                        h1 = _mm512_add_epi64(h1, t1);
-                        h2 = _mm512_add_epi64(h2, t2);
+                        h0 = _mm512_add_epi64(g0, t0);
+                        h1 = _mm512_add_epi64(g1, t1);
+                        h2 = _mm512_add_epi64(g2, t2);
                         ptr = ptr.add(128);
                         left -= 128;
                     }
