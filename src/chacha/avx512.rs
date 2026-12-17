@@ -23,6 +23,11 @@ pub(crate) const BATCH_BLOCKS: usize = 16;
 /// Largest message handled by the direct wide path (32..=128 message blocks).
 pub(crate) const DIRECT_WIDE_MAX: usize = 128 * BLOCK;
 
+/// Largest message handled by the whole-message direct seal: past this the
+/// direct wide loop's per-batch runtime round count costs ~0.3% against the
+/// fixed 8-round bulk loop, beyond the prologue savings.
+pub(crate) const DIRECT_SEAL_MAX: usize = 128 * 1024;
+
 /// Load the constant/key rows of `state` broadcast into both 128-bit lanes.
 #[cfg_attr(not(debug_assertions), inline(always))]
 unsafe fn rows(state: &State) -> [__m256i; 3] {
@@ -332,15 +337,21 @@ pub(crate) unsafe fn xor_quad2(state: &mut State, mut buf: *mut u8) {
     }
 }
 
+/// One quad (blocks 0 and 1) from the current state, advancing by 2.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn key_quad(state: &mut State) -> [__m256i; 4] {
+    let v = rows(state);
+    let c = ctr_row(state, state.words[12], 0);
+    state.advance(2);
+    rounds1(&v, c)
+}
+
 /// Fused prologue: blocks 0 and 1 in one quad call — block 0's first 32
 /// bytes (the Poly1305 one-time key) to `key_out`, block 1's keystream
 /// XORed into `b1` (a zeroed buffer yields the raw keystream).
 #[cfg_attr(not(debug_assertions), inline(always))]
 pub(crate) unsafe fn gen_key_xor2(state: &mut State, key_out: &mut [u8; 32], b1: &mut [u8; BLOCK]) {
-    let v = rows(state);
-    let c = ctr_row(state, state.words[12], 0);
-    state.advance(2);
-    let [a, b, cc, d] = rounds1(&v, c);
+    let [a, b, cc, d] = key_quad(state);
     // block 0 words 0..7 (bytes 0..31) = [a|b] lane 0
     _mm256_storeu_si256(
         key_out.as_mut_ptr().cast(),
@@ -362,6 +373,19 @@ pub(crate) unsafe fn gen_key_xor2(state: &mut State, key_out: &mut [u8; 32], b1:
             _mm256_permute2f128_si256::<0x31>(cc, d),
         ),
     );
+}
+
+/// Fused prologue writing block 0's key and block 1's raw keystream.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn gen_key_ks(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8; BLOCK]) {
+    let [a, b, cc, d] = key_quad(state);
+    _mm256_storeu_si256(
+        key_out.as_mut_ptr().cast(),
+        _mm256_permute2f128_si256::<0x20>(a, b),
+    );
+    let p = ks.as_mut_ptr().cast::<__m256i>();
+    _mm256_storeu_si256(p, _mm256_permute2f128_si256::<0x31>(a, b));
+    _mm256_storeu_si256(p.add(1), _mm256_permute2f128_si256::<0x31>(cc, d));
 }
 
 /// Small-message fused op — same contract as the avx2 kernel's
@@ -2306,6 +2330,18 @@ macro_rules! emit16p {
     }};
 }
 
+/// Kernel-1 prefix for messages past the direct-wide band: block 0's first
+/// 32 bytes → `key_out`, raw keystream blocks 1..=15 → `ks`
+/// (`ks.len() == 15 * BLOCK`). Advances the counter by 16.
+#[target_feature(enable = "avx512f")]
+#[inline(never)]
+pub(crate) unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+    debug_assert_eq!(ks.len(), 15 * BLOCK);
+    let mut key64 = [0u8; 64];
+    unsafe { seal_direct_k1::<true>(state, ks.as_mut_ptr(), &mut key64, 15, 0) };
+    key_out.copy_from_slice(&key64[..32]);
+}
+
 /// Kernel 1 of [`seal_direct`]: 16 blocks from the initial counter; block
 /// 0 → `key64` (raw keystream), blocks `1..=n1` (+`k1` partial) → message.
 /// Advances the counter by the blocks actually stored.
@@ -2482,7 +2518,7 @@ pub(crate) unsafe fn seal_direct(
     len: usize,
     tag_out: &mut [u8; 16],
 ) {
-    debug_assert!(len > crate::aead::SMALL_MAX && len <= DIRECT_WIDE_MAX);
+    debug_assert!(len > crate::aead::SMALL_MAX);
     if len > 15 * BLOCK {
         return unsafe { direct_wide::<false>(state, aad, msg, msg, len, tag_out) };
     }
@@ -2855,7 +2891,7 @@ unsafe fn direct_wide<const OPEN: bool>(
 ) {
     use crate::poly1305::ifma::{IfmaPoly, load8, mul_reduce};
     debug_assert!(len > 15 * BLOCK);
-    debug_assert!(len <= DIRECT_WIDE_MAX);
+    debug_assert!(!OPEN || len <= DIRECT_WIDE_MAX);
 
     let mut key64 = [0u8; 64];
     unsafe { seal_direct_k1::<OPEN>(state, out_base, &mut key64, 15, 0) };

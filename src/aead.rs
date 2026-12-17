@@ -53,6 +53,13 @@ pub(crate) trait Ops {
     /// XORed into `b1` (`b1.len() == BLOCK`; a zeroed buffer therefore
     /// yields the raw keystream). Advances the counter by 2.
     unsafe fn gen_key_xor2(state: &mut State, key_out: &mut [u8; 32], b1: &mut [u8]);
+    /// Like [`Ops::gen_key_xor2`] but stores block 1's raw keystream in
+    /// `ks` (write-only). Default: zero-fill then call `gen_key_xor2`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn gen_key_ks(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8; BLOCK]) {
+        ks.fill(0);
+        unsafe { Self::gen_key_xor2(state, key_out, ks) };
+    }
     /// Small-message fused op (the OpenSSL `chacha20_poly1305_tls_cipher`
     /// shape, message ≤ 3 * BLOCK): ONE kernel call computes block 0 (first
     /// 32 bytes → the one-time key in `key_out`) and the RAW keystream
@@ -62,6 +69,10 @@ pub(crate) trait Ops {
     /// XORs `ks` into the message at whichever pipeline stage the MAC
     /// ordering requires.
     unsafe fn gen_ks_small(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]);
+    /// Whether the backend prefers the compact scalar MAC for messages of
+    /// at most one block (avoids the wide state's initialization cost).
+    const TINY_SCALAR: bool = false;
+
     /// XOR `buf` (any length) with the keystream, advancing the counter.
     /// Backends batch internally.
     unsafe fn chacha_xor(state: &mut State, buf: &mut [u8]);
@@ -187,6 +198,20 @@ pub(crate) trait Ops {
     unsafe fn open_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
         let _ = (state, aad, msg, tag_out);
     }
+
+    /// Whether [`Ops::gen_key_ks15`] is available for messages above
+    /// `DIRECT_OPEN_MAX`: the open bulk path starts from a single 16-block
+    /// kernel deriving the key and the first 15 message-keystream blocks.
+    const DIRECT_OPEN_LARGE: bool = false;
+
+    /// Derive the Poly1305 one-time key (block 0's first 32 bytes) and the
+    /// raw keystream for message blocks 1..=15 in one 16-block kernel;
+    /// `ks.len() == 15 * BLOCK`. Advances the counter by 16. Default:
+    /// no-op (never called).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+        let _ = (state, key_out, ks);
+    }
 }
 
 /// Largest message the IETF 32-bit counter can address (256 GiB - 64 KiB).
@@ -229,7 +254,9 @@ pub(crate) unsafe fn poly_with_aad_at<B: crate::poly1305::Backend>(
         crate::poly1305::clear_key(key);
         poly.update(aad);
         let aad_pad = (16 - aad.len() % 16) % 16;
-        poly.update(&[0u8; 16][..aad_pad]);
+        if aad_pad > 0 {
+            poly.update(&[0u8; 16][..aad_pad]);
+        }
     }
 }
 
@@ -289,7 +316,9 @@ pub(crate) unsafe fn finish_tag<B: crate::poly1305::Backend>(
     out: &mut [u8; 16],
 ) {
     let ct_pad = (16 - ct_len % 16) % 16;
-    poly.update(&[0u8; 16][..ct_pad]);
+    if ct_pad > 0 {
+        poly.update(&[0u8; 16][..ct_pad]);
+    }
     let mut lengths = [0u8; 16];
     lengths[..8].copy_from_slice(&(aad_len as u64).to_le_bytes());
     lengths[8..].copy_from_slice(&(ct_len as u64).to_le_bytes());
@@ -354,8 +383,20 @@ unsafe fn process<O: Ops, const SEAL: bool>(
         // boundary: 64 bytes is also faster here than in the sweep path.
         if msg.len() <= BLOCK {
             let mut key32 = [0u8; 32];
-            let mut ks1 = [0u8; BLOCK];
-            O::gen_key_xor2(state, &mut key32, &mut ks1);
+            let mut ks1 = core::mem::MaybeUninit::<[u8; BLOCK]>::uninit();
+            // SAFETY: gen_key_ks writes all BLOCK bytes of `ks1`.
+            let ks1 = ks1.assume_init_mut();
+            O::gen_key_ks(state, &mut key32, ks1);
+            if O::TINY_SCALAR && aad.len() <= 64 {
+                if SEAL {
+                    crate::chacha::xor_bytes(msg, &ks1[..msg.len()]);
+                    crate::poly1305::tiny::mac_padded(&mut key32, aad, msg, tag_out);
+                } else {
+                    crate::poly1305::tiny::mac_padded(&mut key32, aad, msg, tag_out);
+                    crate::chacha::xor_bytes(msg, &ks1[..msg.len()]);
+                }
+                return;
+            }
             let mut poly_slot = core::mem::MaybeUninit::<Poly<O::Poly>>::uninit();
             poly_with_aad_at(&mut poly_slot, &mut key32, aad);
             let poly = &mut *poly_slot.as_mut_ptr();
@@ -424,50 +465,96 @@ unsafe fn process<O: Ops, const SEAL: bool>(
         // Seal XORs block 1 straight into the message; open parks the
         // keystream in `ks1` — the MAC must read pristine ciphertext before
         // the XOR destroys it, so it is applied after absorbing msg[..BLOCK].
+        //
+        // Backends with `DIRECT_OPEN_LARGE` open messages above the direct
+        // band from a 16-block kernel instead: block 0 yields the key and
+        // blocks 1..=15 the first 960 bytes, which are absorbed as pristine
+        // ciphertext before the stacked keystream is applied.
         let mut key32 = [0u8; 32];
         let mut ks1 = [0u8; BLOCK];
-        if SEAL {
-            O::gen_key_xor2(state, &mut key32, &mut msg[..BLOCK]);
-        } else {
-            O::gen_key_xor2(state, &mut key32, &mut ks1);
-        }
         let mut poly_slot = core::mem::MaybeUninit::<Poly<O::Poly>>::uninit();
-        poly_with_aad_at(&mut poly_slot, &mut key32, aad);
-        let poly = &mut *poly_slot.as_mut_ptr();
-
-        // ── MAC/keystream interleave ──
-        // The Poly1305 stream (AAD zero-padded) is generally NOT aligned with the
-        // ChaCha block grid: the AAD shifts the 4-block absorb windows by
-        // `s = (-aad_total) mod 64` bytes relative to message byte 0. The two
-        // cursors below absorb that shift:
-        //   `off`      — keystream cursor (always ChaCha-block aligned);
-        //   `poly_off` — ciphertext cursor fed into Poly1305.
-        // seal keeps poly at or behind the xor cursor; open keeps it at or ahead
-        // (it must read unmodified ciphertext).
-        let m = poly.pending_blocks(); // whole blocks buffered (≤ 8)
-        // Prologue absorbs just enough message bytes to bring the poly stream
-        // to a 64-byte boundary (`pending_blocks % 4 == 0`) before `absorb4`.
-        let s = (4 - m % 4) % 4 * 16;
         let mut off;
         let mut poly_off;
-
-        // (msg.len() > SMALL_MAX ≥ BLOCK + s always holds: no tiny branch.)
-        // Prologue: the poly alignment window. Block 1 was consumed by
-        // the fused call above; when s > 0 the first 4-block window
-        // straddles blocks 1 and 2.
-        if SEAL {
-            // (block 1 was xored into msg by the fused call)
-            poly.update(&msg[..s]);
-            poly_off = s;
-        } else {
-            poly.update(&msg[..s]);
-            poly.absorb4(msg[s..s + BLOCK].try_into().unwrap());
-            crate::chacha::xor_bytes(&mut msg[..BLOCK], &ks1);
-            poly_off = s + BLOCK;
-        }
-        off = BLOCK;
-        // Fused bulk loop.
+        // Use the k1 open prefix only when it leaves a ≤2-block remainder
+        // on the 16-block batch grid: the 2-block prologue would otherwise
+        // leave a smaller remainder and the engine tail would do more work.
+        let prefix = 15 * BLOCK;
         let batch = O::CHACHA_BATCH * BLOCK;
+        if !SEAL
+            && O::DIRECT_OPEN_LARGE
+            && msg.len() > O::DIRECT_OPEN_MAX
+            && (msg.len() - prefix) % batch < 2 * BLOCK
+        {
+            let mut ks0 = core::mem::MaybeUninit::<[u8; 15 * BLOCK]>::uninit();
+            // SAFETY: gen_key_ks15 fills all 15 blocks.
+            let ks0 = ks0.assume_init_mut();
+            O::gen_key_ks15(state, &mut key32, ks0);
+            poly_with_aad_at(&mut poly_slot, &mut key32, aad);
+            let poly = &mut *poly_slot.as_mut_ptr();
+            let m = poly.pending_blocks();
+            let s = (4 - m % 4) % 4 * 16;
+            if s > 0 {
+                poly.update(&msg[..s]);
+            }
+            poly_off = s;
+            match poly.pending_blocks() {
+                8 => poly.absorb_blocks(&[]),
+                4 => {
+                    poly.absorb_blocks(&msg[poly_off..poly_off + BLOCK]);
+                    poly_off += BLOCK;
+                },
+                _ => {},
+            }
+            // Pristine ciphertext through the prefix, then XOR the stack
+            // keystream; the MAC leads `off` by the alignment shift.
+            if poly_off < prefix {
+                let n = (prefix - poly_off).div_ceil(128) * 128;
+                poly.absorb_blocks(&msg[poly_off..poly_off + n]);
+                poly_off += n;
+            }
+            crate::chacha::xor_bytes(&mut msg[..prefix], &ks0[..prefix]);
+            off = prefix;
+        } else {
+            if SEAL {
+                O::gen_key_xor2(state, &mut key32, &mut msg[..BLOCK]);
+            } else {
+                O::gen_key_xor2(state, &mut key32, &mut ks1);
+            }
+            poly_with_aad_at(&mut poly_slot, &mut key32, aad);
+            let poly = &mut *poly_slot.as_mut_ptr();
+
+            // ── MAC/keystream interleave ──
+            // The Poly1305 stream (AAD zero-padded) is generally NOT aligned with the
+            // ChaCha block grid: the AAD shifts the 4-block absorb windows by
+            // `s = (-aad_total) mod 64` bytes relative to message byte 0. The two
+            // cursors below absorb that shift:
+            //   `off`      — keystream cursor (always ChaCha-block aligned);
+            //   `poly_off` — ciphertext cursor fed into Poly1305.
+            // seal keeps poly at or behind the xor cursor; open keeps it at or ahead
+            // (it must read unmodified ciphertext).
+            let m = poly.pending_blocks(); // whole blocks buffered (≤ 8)
+            // Prologue absorbs just enough message bytes to bring the poly stream
+            // to a 64-byte boundary (`pending_blocks % 4 == 0`) before `absorb4`.
+            let s = (4 - m % 4) % 4 * 16;
+
+            // (msg.len() > SMALL_MAX ≥ BLOCK + s always holds: no tiny branch.)
+            // Prologue: the poly alignment window. Block 1 was consumed by
+            // the fused call above; when s > 0 the first 4-block window
+            // straddles blocks 1 and 2.
+            if SEAL {
+                // (block 1 was xored into msg by the fused call)
+                poly.update(&msg[..s]);
+                poly_off = s;
+            } else {
+                poly.update(&msg[..s]);
+                poly.absorb4(msg[s..s + BLOCK].try_into().unwrap());
+                crate::chacha::xor_bytes(&mut msg[..BLOCK], &ks1);
+                poly_off = s + BLOCK;
+            }
+            off = BLOCK;
+        }
+        let poly = &mut *poly_slot.as_mut_ptr();
+        // Fused bulk loop.
         while msg.len() - off >= batch {
             if SEAL {
                 // Ciphertext from earlier batches not yet absorbed.

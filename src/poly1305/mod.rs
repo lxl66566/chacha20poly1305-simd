@@ -22,6 +22,7 @@ pub(crate) mod avx2;
 pub(crate) mod ifma;
 #[cfg(backend_neon)]
 pub(crate) mod neon;
+pub(crate) mod tiny;
 
 /// Primitive operations each Poly1305 backend must provide.
 pub(crate) trait Backend {

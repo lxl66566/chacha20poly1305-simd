@@ -20,6 +20,11 @@ impl Ops for Avx512Ops {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn gen_key_ks(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8; BLOCK]) {
+        crate::chacha::avx512::gen_key_ks(state, key_out, ks);
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn gen_ks_small(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
         crate::chacha::avx512::gen_ks_small(state, key_out, ks);
     }
@@ -80,10 +85,12 @@ impl Ops for Avx512IfmaOps {
     type Poly = crate::poly1305::ifma::IfmaPoly;
 
     const CHACHA_BATCH: usize = crate::chacha::avx512::BATCH_BLOCKS;
+    const DIRECT_OPEN_LARGE: bool = true;
     const DIRECT_OPEN_MAX: usize = crate::chacha::avx512::DIRECT_WIDE_MAX;
-    const DIRECT_SEAL_MAX: usize = crate::chacha::avx512::DIRECT_WIDE_MAX;
+    const DIRECT_SEAL_MAX: usize = crate::chacha::avx512::DIRECT_SEAL_MAX;
     const FUSED_MEDIUM: bool = true;
     const FUSED_OPEN: bool = true;
+    const TINY_SCALAR: bool = true;
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn seal_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
@@ -102,8 +109,19 @@ impl Ops for Avx512IfmaOps {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe { crate::chacha::avx512::gen_key_ks15(state, key_out, ks) }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn gen_key_xor2(state: &mut State, key_out: &mut [u8; 32], b1: &mut [u8]) {
         unsafe { <Avx512Ops as Ops>::gen_key_xor2(state, key_out, b1) }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn gen_key_ks(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8; BLOCK]) {
+        unsafe { <Avx512Ops as Ops>::gen_key_ks(state, key_out, ks) }
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -550,6 +568,8 @@ mod tests {
             // Generic fused medium tails past direct_wide: bulk hand-off,
             // 512-byte steady iterations, and 1..=8-block partial tails.
             (8193, 16),
+            (8193, 24),
+            (8194, 17),
             (8704, 0),
             (9216, 16),
             (9217, 48),
