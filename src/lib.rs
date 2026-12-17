@@ -537,11 +537,10 @@ impl ChaCha20Poly1305 {
         payload: impl Into<Payload<'msg, 'aad>>,
     ) -> Result<alloc::vec::Vec<u8>, Error> {
         let payload = payload.into();
-        let mut buf = alloc::vec![0u8; payload.msg.len() + 16];
-        buf[..payload.msg.len()].copy_from_slice(payload.msg);
-        let tag =
-            self.encrypt_in_place_detached(nonce, payload.aad, &mut buf[..payload.msg.len()])?;
-        buf[payload.msg.len()..].copy_from_slice(&tag);
+        let mut buf = alloc::vec::Vec::with_capacity(payload.msg.len() + 16);
+        buf.extend_from_slice(payload.msg);
+        let tag = self.encrypt_in_place_detached(nonce, payload.aad, &mut buf)?;
+        buf.extend_from_slice(&tag);
         Ok(buf)
     }
 
@@ -562,8 +561,8 @@ impl ChaCha20Poly1305 {
                 .checked_sub(16)
                 .ok_or(Error::InvalidLength)?,
         );
-        let mut buf = alloc::vec![0u8; ct.len()];
-        buf.copy_from_slice(ct);
+        let mut buf = alloc::vec::Vec::with_capacity(ct.len());
+        buf.extend_from_slice(ct);
         self.decrypt_in_place_detached(
             nonce,
             payload.aad,
