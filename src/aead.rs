@@ -73,6 +73,11 @@ pub(crate) trait Ops {
     /// at most one block (avoids the wide state's initialization cost).
     const TINY_SCALAR: bool = false;
 
+    /// Largest message up to [`SMALL_MAX`] that also uses the compact scalar
+    /// MAC when [`TINY_SCALAR`](Ops::TINY_SCALAR) holds. 0 disables the
+    /// extension past one block.
+    const TINY_SCALAR_MAX: usize = 0;
+
     /// XOR `buf` (any length) with the keystream, advancing the counter.
     /// Backends batch internally.
     unsafe fn chacha_xor(state: &mut State, buf: &mut [u8]);
@@ -199,17 +204,18 @@ pub(crate) trait Ops {
         let _ = (state, aad, msg, tag_out);
     }
 
-    /// Whether [`Ops::gen_key_ks15`] is available for messages above
-    /// `DIRECT_OPEN_MAX`: the open bulk path starts from a single 16-block
-    /// kernel deriving the key and the first 15 message-keystream blocks.
-    const DIRECT_OPEN_LARGE: bool = false;
+    /// Whether [`Ops::gen_key_ks_prefix`] is available for messages above
+    /// the direct bands: the bulk prologue starts from a single 16-block
+    /// kernel deriving the key and the first message-keystream blocks.
+    const K1_PREFIX: bool = false;
 
     /// Derive the Poly1305 one-time key (block 0's first 32 bytes) and the
-    /// raw keystream for message blocks 1..=15 in one 16-block kernel;
-    /// `ks.len() == 15 * BLOCK`. Advances the counter by 16. Default:
-    /// no-op (never called).
+    /// raw keystream for the first `ks.len() / BLOCK` message blocks in one
+    /// 16-block kernel; `ks.len()` is a nonzero multiple of `BLOCK` with
+    /// `ks.len() <= 15 * BLOCK`. Advances the counter by `ks.len() / BLOCK + 1`.
+    /// Default: no-op (never called).
     #[cfg_attr(not(debug_assertions), inline(always))]
-    unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+    unsafe fn gen_key_ks_prefix(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
         let _ = (state, key_out, ks);
     }
 }
@@ -363,6 +369,49 @@ pub(crate) fn open<O: Ops>(state: &mut State, aad: &[u8], buf: &mut [u8], tag: &
     ct_eq(&computed, tag)
 }
 
+/// Choose the k1 prefix block count (1..=15) for an open message so the
+/// 16-block bulk grid leaves the smallest medium tail after accounting for
+/// the MAC's post-prefix alignment overshoot.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn k1_open_blocks(aad_len: usize, msg_len: usize) -> usize {
+    let a = aad_len.div_ceil(16);
+    let m = if a == 0 {
+        0
+    } else if a.is_multiple_of(8) {
+        8
+    } else {
+        a % 8
+    };
+    let s = (4 - m % 4) % 4 * 16;
+    let off0 = match m + s / 16 {
+        0 => 0,
+        8 => s,
+        _ => s + 64,
+    };
+    let mut best = 15usize;
+    let mut best_rem = usize::MAX;
+    for n1 in 1..=15usize {
+        let prefix = n1 * BLOCK;
+        let off = if off0 < prefix {
+            off0 + ((prefix - off0 + 127) & !127)
+        } else {
+            off0
+        };
+        let lag = off - prefix;
+        let r0 = (msg_len - prefix) % 1024;
+        let rem = if r0 >= lag {
+            r0
+        } else {
+            r0 + 1024
+        };
+        if rem < best_rem {
+            best_rem = rem;
+            best = n1;
+        }
+    }
+    best
+}
+
 /// Shared fused pipeline. `SEAL` selects the per-chunk phase order:
 /// seal = xor then MAC (MAC eats the produced ciphertext), open = MAC then
 /// xor (MAC eats the received ciphertext).
@@ -426,6 +475,16 @@ unsafe fn process<O: Ops, const SEAL: bool>(
             let ks = ks.assume_init_mut();
             let n = msg.len().div_ceil(BLOCK) * BLOCK;
             O::gen_ks_small(state, &mut key32, &mut ks[..n]);
+            if O::TINY_SCALAR && aad.len() <= 64 && msg.len() <= O::TINY_SCALAR_MAX {
+                if SEAL {
+                    crate::chacha::xor_bytes(msg, &ks[..msg.len()]);
+                    crate::poly1305::tiny::mac_padded(&mut key32, aad, msg, tag_out);
+                } else {
+                    crate::poly1305::tiny::mac_padded(&mut key32, aad, msg, tag_out);
+                    crate::chacha::xor_bytes(msg, &ks[..msg.len()]);
+                }
+                return;
+            }
             let mut poly_slot = core::mem::MaybeUninit::<Poly<O::Poly>>::uninit();
             poly_with_aad_at(&mut poly_slot, &mut key32, aad);
             let poly = &mut *poly_slot.as_mut_ptr();
@@ -466,29 +525,43 @@ unsafe fn process<O: Ops, const SEAL: bool>(
         // keystream in `ks1` — the MAC must read pristine ciphertext before
         // the XOR destroys it, so it is applied after absorbing msg[..BLOCK].
         //
-        // Backends with `DIRECT_OPEN_LARGE` open messages above the direct
-        // band from a 16-block kernel instead: block 0 yields the key and
-        // blocks 1..=15 the first 960 bytes, which are absorbed as pristine
-        // ciphertext before the stacked keystream is applied.
+        // Backends with `K1_PREFIX` start messages above the direct bands
+        // from a 16-block kernel instead: block 0 yields the key and blocks
+        // 1..=n1 the first n1 message blocks. Open absorbs the prefix as
+        // pristine ciphertext before applying the stacked keystream; seal
+        // applies it first and absorbs only written ciphertext.
         let mut key32 = [0u8; 32];
         let mut ks1 = [0u8; BLOCK];
         let mut poly_slot = core::mem::MaybeUninit::<Poly<O::Poly>>::uninit();
         let mut off;
         let mut poly_off;
-        // Use the k1 open prefix only when it leaves a ≤2-block remainder
-        // on the 16-block batch grid: the 2-block prologue would otherwise
-        // leave a smaller remainder and the engine tail would do more work.
-        let prefix = 15 * BLOCK;
         let batch = O::CHACHA_BATCH * BLOCK;
-        if !SEAL
-            && O::DIRECT_OPEN_LARGE
-            && msg.len() > O::DIRECT_OPEN_MAX
-            && (msg.len() - prefix) % batch < 2 * BLOCK
-        {
+        // The k1 kernel always computes 16 blocks, so a short prefix wastes
+        // the unused lanes; keep the generic 2-block prologue below 10
+        // prefix blocks.
+        let k1_min = 10;
+        let k1_open_n1 = if !SEAL && O::K1_PREFIX && msg.len() > O::DIRECT_OPEN_MAX {
+            debug_assert_eq!(batch, 16 * BLOCK);
+            k1_open_blocks(aad.len(), msg.len())
+        } else {
+            0
+        };
+        let k1_seal_n1 = if SEAL && O::K1_PREFIX && msg.len() > O::DIRECT_SEAL_MAX {
+            let k1_mod = (msg.len() % batch) / BLOCK;
+            if k1_mod == 0 {
+                batch / BLOCK - 1
+            } else {
+                k1_mod
+            }
+        } else {
+            0
+        };
+        if k1_open_n1 >= k1_min {
+            let prefix = k1_open_n1 * BLOCK;
             let mut ks0 = core::mem::MaybeUninit::<[u8; 15 * BLOCK]>::uninit();
-            // SAFETY: gen_key_ks15 fills all 15 blocks.
+            // SAFETY: gen_key_ks_prefix fills the first `prefix` bytes.
             let ks0 = ks0.assume_init_mut();
-            O::gen_key_ks15(state, &mut key32, ks0);
+            O::gen_key_ks_prefix(state, &mut key32, &mut ks0[..prefix]);
             poly_with_aad_at(&mut poly_slot, &mut key32, aad);
             let poly = &mut *poly_slot.as_mut_ptr();
             let m = poly.pending_blocks();
@@ -505,14 +578,45 @@ unsafe fn process<O: Ops, const SEAL: bool>(
                 },
                 _ => {},
             }
-            // Pristine ciphertext through the prefix, then XOR the stack
-            // keystream; the MAC leads `off` by the alignment shift.
+            // Pristine ciphertext through the aligned stream boundary past
+            // the prefix, then XOR the stack keystream; the MAC leads `off`
+            // by the alignment shift.
             if poly_off < prefix {
                 let n = (prefix - poly_off).div_ceil(128) * 128;
                 poly.absorb_blocks(&msg[poly_off..poly_off + n]);
                 poly_off += n;
             }
             crate::chacha::xor_bytes(&mut msg[..prefix], &ks0[..prefix]);
+            off = prefix;
+        } else if k1_seal_n1 >= k1_min {
+            let prefix = k1_seal_n1 * BLOCK;
+            let mut ks0 = core::mem::MaybeUninit::<[u8; 15 * BLOCK]>::uninit();
+            // SAFETY: gen_key_ks_prefix fills the first `prefix` bytes.
+            let ks0 = ks0.assume_init_mut();
+            O::gen_key_ks_prefix(state, &mut key32, &mut ks0[..prefix]);
+            crate::chacha::xor_bytes(&mut msg[..prefix], &ks0[..prefix]);
+            poly_with_aad_at(&mut poly_slot, &mut key32, aad);
+            let poly = &mut *poly_slot.as_mut_ptr();
+            let m = poly.pending_blocks();
+            let s = (4 - m % 4) % 4 * 16;
+            if s > 0 {
+                poly.update(&msg[..s]);
+            }
+            poly_off = s;
+            match poly.pending_blocks() {
+                8 => poly.absorb_blocks(&[]),
+                4 if poly_off + BLOCK <= prefix => {
+                    poly.absorb_blocks(&msg[poly_off..poly_off + BLOCK]);
+                    poly_off += BLOCK;
+                },
+                _ => {},
+            }
+            // Seal absorbs only ciphertext already written by the prefix.
+            if poly.pending_blocks() == 0 && poly_off + 2 * BLOCK <= prefix {
+                let n = (prefix - poly_off) & !(2 * BLOCK - 1);
+                poly.absorb_blocks(&msg[poly_off..poly_off + n]);
+                poly_off += n;
+            }
             off = prefix;
         } else {
             if SEAL {

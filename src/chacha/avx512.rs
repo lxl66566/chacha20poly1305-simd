@@ -216,6 +216,72 @@ unsafe fn rounds3(v: &[__m256i; 3], ctrs: &[__m256i; 3]) -> [[__m256i; 4]; 3] {
     ]
 }
 
+/// Five-quad (10-block) variant of [`rounds4`] — covers 449..=576-byte
+/// direct messages (key + 9..=10 message blocks) without the 16-block zmm
+/// kernel's discarded blocks.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn rounds5(v: &[__m256i; 3], ctrs: &[__m256i; 5]) -> [[__m256i; 4]; 5] {
+    let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctrs[0]);
+    let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctrs[1]);
+    let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], ctrs[2]);
+    let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], ctrs[3]);
+    let (mut a4, mut b4, mut c4, mut d4) = (v[0], v[1], v[2], ctrs[4]);
+    for _ in 0..10 {
+        qr!(a0, b0, c0, d0);
+        qr!(a1, b1, c1, d1);
+        qr!(a2, b2, c2, d2);
+        qr!(a3, b3, c3, d3);
+        qr!(a4, b4, c4, d4);
+        to_cols!(a0, b0, c0, d0);
+        to_cols!(a1, b1, c1, d1);
+        to_cols!(a2, b2, c2, d2);
+        to_cols!(a3, b3, c3, d3);
+        to_cols!(a4, b4, c4, d4);
+        qr!(a0, b0, c0, d0);
+        qr!(a1, b1, c1, d1);
+        qr!(a2, b2, c2, d2);
+        qr!(a3, b3, c3, d3);
+        qr!(a4, b4, c4, d4);
+        to_rows!(a0, b0, c0, d0);
+        to_rows!(a1, b1, c1, d1);
+        to_rows!(a2, b2, c2, d2);
+        to_rows!(a3, b3, c3, d3);
+        to_rows!(a4, b4, c4, d4);
+    }
+    [
+        [
+            _mm256_add_epi32(a0, v[0]),
+            _mm256_add_epi32(b0, v[1]),
+            _mm256_add_epi32(c0, v[2]),
+            _mm256_add_epi32(d0, ctrs[0]),
+        ],
+        [
+            _mm256_add_epi32(a1, v[0]),
+            _mm256_add_epi32(b1, v[1]),
+            _mm256_add_epi32(c1, v[2]),
+            _mm256_add_epi32(d1, ctrs[1]),
+        ],
+        [
+            _mm256_add_epi32(a2, v[0]),
+            _mm256_add_epi32(b2, v[1]),
+            _mm256_add_epi32(c2, v[2]),
+            _mm256_add_epi32(d2, ctrs[2]),
+        ],
+        [
+            _mm256_add_epi32(a3, v[0]),
+            _mm256_add_epi32(b3, v[1]),
+            _mm256_add_epi32(c3, v[2]),
+            _mm256_add_epi32(d3, ctrs[3]),
+        ],
+        [
+            _mm256_add_epi32(a4, v[0]),
+            _mm256_add_epi32(b4, v[1]),
+            _mm256_add_epi32(c4, v[2]),
+            _mm256_add_epi32(d4, ctrs[4]),
+        ],
+    ]
+}
+
 /// Two-quad (4-block) variant of [`rounds4`] — the OpenSSL 4x ladder tier
 /// for 256..511-byte tails.
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -2330,15 +2396,15 @@ macro_rules! emit16p {
     }};
 }
 
-/// Kernel-1 prefix for messages past the direct-wide band: block 0's first
-/// 32 bytes → `key_out`, raw keystream blocks 1..=15 → `ks`
-/// (`ks.len() == 15 * BLOCK`). Advances the counter by 16.
+/// Kernel-1 prefix for messages past the direct bands: block 0's first
+/// 32 bytes → `key_out`, raw keystream blocks 1..=n → `ks`
+/// (`ks.len() == n * BLOCK`, 1..=15). Advances the counter by n + 1.
 #[target_feature(enable = "avx512f")]
 #[inline(never)]
-pub(crate) unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
-    debug_assert_eq!(ks.len(), 15 * BLOCK);
+pub(crate) unsafe fn gen_key_ks_prefix(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+    debug_assert!(!ks.is_empty() && ks.len() <= 15 * BLOCK && ks.len().is_multiple_of(BLOCK));
     let mut key64 = [0u8; 64];
-    unsafe { seal_direct_k1::<true>(state, ks.as_mut_ptr(), &mut key64, 15, 0) };
+    unsafe { seal_direct_k1::<true>(state, ks.as_mut_ptr(), &mut key64, ks.len() / BLOCK, 0) };
     key_out.copy_from_slice(&key64[..32]);
 }
 
@@ -2419,27 +2485,66 @@ unsafe fn direct_cipher<const RAW: bool>(
     let nfull = len / BLOCK; // 4..=15 whole message blocks
     let k = len % BLOCK;
 
-    if len <= 7 * BLOCK {
-        // Quad batch: blocks 0..8 (key + up to 7 message blocks). Messages
-        // ≤ 320 B need ≤ 6 blocks — `rounds3` skips the 4th quad's rounds.
+    if len <= 9 * BLOCK {
+        // Quad batch: blocks 0..10 (key + up to 9 message blocks). ≤ 320 B
+        // needs ≤ 6 blocks (`rounds3`), 321..=448 B ≤ 8 (`rounds4`), and
+        // 449..=576 B ≤ 10 (`rounds5`). Emit per quad with a compile-time
+        // state-block index so the finalized rows store straight from
+        // registers instead of spilling the whole quad array.
         let v = rows(state);
         let base = state.words[12];
         state.words[12] = 1 + nfull as u32 + u32::from(k > 0);
-        let quads: [(__m256i, __m256i, __m256i, __m256i); 4] = if len <= 5 * BLOCK {
+        macro_rules! store_pair {
+            ($sb:literal, $q:expr) => {{
+                let (a, bb, c, d) = $q;
+                let sb: usize = $sb;
+                if sb == 0 {
+                    _mm256_storeu_si256(
+                        key32.as_mut_ptr().cast(),
+                        _mm256_permute2f128_si256::<0x20>(a, bb),
+                    );
+                } else if sb <= nfull {
+                    if RAW {
+                        store_blk_raw(out, sb - 1, a, bb, c, d, 0, BLOCK);
+                    } else {
+                        store_blk(out, sb - 1, a, bb, c, d, 0, BLOCK);
+                    }
+                } else if sb == nfull + 1 && k > 0 {
+                    if RAW {
+                        store_blk_raw(out, nfull, a, bb, c, d, 0, k);
+                    } else {
+                        store_blk(out, nfull, a, bb, c, d, 0, k);
+                    }
+                }
+                if sb + 1 <= nfull {
+                    if RAW {
+                        store_blk_raw(out, sb, a, bb, c, d, 1, BLOCK);
+                    } else {
+                        store_blk(out, sb, a, bb, c, d, 1, BLOCK);
+                    }
+                } else if sb + 1 == nfull + 1 && k > 0 {
+                    if RAW {
+                        store_blk_raw(out, nfull, a, bb, c, d, 1, k);
+                    } else {
+                        store_blk(out, nfull, a, bb, c, d, 1, k);
+                    }
+                }
+            }};
+        }
+        macro_rules! store_quads {
+            ($vs:expr, $($i:literal => $sb:literal),+) => {{ $(
+                store_pair!($sb, ($vs[$i][0], $vs[$i][1], $vs[$i][2], $vs[$i][3]));
+            )+ }};
+        }
+        if len <= 5 * BLOCK {
             let ctrs = [
                 ctr_row(state, base, 0),
                 ctr_row(state, base, 1),
                 ctr_row(state, base, 2),
             ];
             let vs = rounds3(&v, &ctrs);
-            [
-                (vs[0][0], vs[0][1], vs[0][2], vs[0][3]),
-                (vs[1][0], vs[1][1], vs[1][2], vs[1][3]),
-                (vs[2][0], vs[2][1], vs[2][2], vs[2][3]),
-                // Dead slot: ≤ 320 B touches at most state block 5 = quad 2.
-                (vs[2][0], vs[2][1], vs[2][2], vs[2][3]),
-            ]
-        } else {
+            store_quads!(vs, 0 => 0, 1 => 2, 2 => 4);
+        } else if len <= 7 * BLOCK {
             let ctrs = [
                 ctr_row(state, base, 0),
                 ctr_row(state, base, 1),
@@ -2447,43 +2552,17 @@ unsafe fn direct_cipher<const RAW: bool>(
                 ctr_row(state, base, 3),
             ];
             let vs = rounds4(&v, &ctrs);
-            [
-                (vs[0][0], vs[0][1], vs[0][2], vs[0][3]),
-                (vs[1][0], vs[1][1], vs[1][2], vs[1][3]),
-                (vs[2][0], vs[2][1], vs[2][2], vs[2][3]),
-                (vs[3][0], vs[3][1], vs[3][2], vs[3][3]),
-            ]
-        };
-        // Block 0's first 32 bytes = the one-time key (quad 0, lane 0).
-        unsafe {
-            _mm256_storeu_si256(
-                key32.as_mut_ptr().cast(),
-                _mm256_permute2f128_si256::<0x20>(quads[0].0, quads[0].1),
-            );
-        }
-        // Message block i (buffer offset i·64) = state block i+1
-        // = quad (i+1)/2, lane (i+1)%2.
-        for i in 0..nfull {
-            let b = i + 1;
-            let (a, bb, c, d) = quads[b / 2];
-            unsafe {
-                if RAW {
-                    store_blk_raw(out, i, a, bb, c, d, b % 2, BLOCK);
-                } else {
-                    store_blk(out, i, a, bb, c, d, b % 2, BLOCK);
-                }
-            }
-        }
-        if k > 0 {
-            let b = nfull + 1;
-            let (a, bb, c, d) = quads[b / 2];
-            unsafe {
-                if RAW {
-                    store_blk_raw(out, nfull, a, bb, c, d, b % 2, k);
-                } else {
-                    store_blk(out, nfull, a, bb, c, d, b % 2, k);
-                }
-            }
+            store_quads!(vs, 0 => 0, 1 => 2, 2 => 4, 3 => 6);
+        } else {
+            let ctrs = [
+                ctr_row(state, base, 0),
+                ctr_row(state, base, 1),
+                ctr_row(state, base, 2),
+                ctr_row(state, base, 3),
+                ctr_row(state, base, 4),
+            ];
+            let vs = rounds5(&v, &ctrs);
+            store_quads!(vs, 0 => 0, 1 => 2, 2 => 4, 3 => 6, 4 => 8);
         }
     } else {
         let mut key64 = [0u8; 64];
@@ -2498,10 +2577,11 @@ unsafe fn direct_cipher<const RAW: bool>(
 /// 512-bit ops are double-pumped and quads beat zmm per block at small
 /// counts):
 ///
-/// - ≤ 448 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
-///   blocks) above — block 0 yields the key, blocks 1..N (+ masked partial) the message.
+/// - ≤ 576 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
+///   blocks) for ≤ 448 B, `rounds5` (10 blocks) above — block 0 yields the key, blocks 1..N (+
+///   masked partial) the message.
 /// - ≤ 960 B: one word-major zmm batch (16 blocks) via [`seal_direct_k1`] — the wider batch
-///   amortizes its shuffle-free rounds from ~9 blocks on.
+///   amortizes its shuffle-free rounds from ~11 blocks on.
 ///
 /// Longer messages up to [`DIRECT_WIDE_MAX`] delegate to [`direct_wide`]
 /// (kernel 1 then fused 16-block zmm batches with a fused quad tail).
@@ -2524,14 +2604,27 @@ pub(crate) unsafe fn seal_direct(
     }
     let mut key32 = [0u8; 32];
     unsafe { direct_cipher::<false>(state, msg, len, &mut key32) };
-
+    if wide_tail7(aad.len(), len) {
+        let mut poly_slot =
+            core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe { crate::poly1305::ifma_tail::IfmaTailPoly::new_at(poly_slot.as_mut_ptr(), &key32) };
+        crate::poly1305::clear_key(&mut key32);
+        let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
+        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
+        unsafe {
+            poly.absorb_padded(aad);
+            poly.absorb_padded(ct);
+            poly.absorb_lengths(aad.len(), len);
+            poly.finalize_tag(tag_out);
+        }
+        return;
+    }
     let mut poly_slot =
         core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
     // SAFETY: callers reached this through the ifma entry points.
     unsafe { crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad) };
     let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
-
-    // MAC alignment window (the whole buffer is ciphertext by now).
     let m = poly.pending_blocks();
     let s = (4 - m % 4) % 4 * 16;
     if s > 0 {
@@ -2571,12 +2664,29 @@ pub(crate) unsafe fn open_direct(
     // SAFETY: direct_cipher wrote the first `len` bytes of `ks`.
     let ks = unsafe { &*ks.as_ptr() };
 
+    if wide_tail7(aad.len(), len) {
+        let mut poly_slot =
+            core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe { crate::poly1305::ifma_tail::IfmaTailPoly::new_at(poly_slot.as_mut_ptr(), &key32) };
+        crate::poly1305::clear_key(&mut key32);
+        let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
+        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
+        unsafe {
+            poly.absorb_padded(aad);
+            poly.absorb_padded(ct);
+            poly.absorb_lengths(aad.len(), len);
+        }
+        // XOR after the MAC read pristine ciphertext; overlap it with finalize.
+        unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), &ks[..len]) };
+        unsafe { poly.finalize_tag(tag_out) };
+        return;
+    }
     let mut poly_slot =
         core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
     // SAFETY: callers reached this through the ifma entry points.
     unsafe { crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad) };
     let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
-
     let m = poly.pending_blocks();
     let s = (4 - m % 4) % 4 * 16;
     if s > 0 {
@@ -2586,6 +2696,92 @@ pub(crate) unsafe fn open_direct(
     // XOR after the MAC read pristine ciphertext; overlap it with finalize.
     unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), &ks[..len]) };
     unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
+}
+
+/// Whether the MAC stream (`AAD ‖ CT ‖ lengths`) leaves 7 whole blocks past
+/// its last 8-block group; only that remainder gains from the wide tail fold.
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn wide_tail7(aad_len: usize, msg_len: usize) -> bool {
+    (aad_len.div_ceil(16) + msg_len.div_ceil(16) + 1) % 8 == 7
+}
+
+/// MAC stream state shared by the two direct_wide paths: the bulk
+/// [`IfmaPoly`](crate::poly1305::ifma::IfmaPoly) wrapper for most lengths and
+/// the wide-tail [`IfmaTailPoly`](crate::poly1305::ifma_tail::IfmaTailPoly)
+/// when the stream leaves 7 blocks past the last 8-block group.
+#[derive(Clone, Copy)]
+enum WidePoly {
+    Old(*mut crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>),
+    Tail(*mut crate::poly1305::ifma_tail::IfmaTailPoly),
+}
+
+impl WidePoly {
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn ensure_stream(self) {
+        match self {
+            Self::Old(p) => unsafe { (*p).inner_mut().ensure_stream() },
+            Self::Tail(p) => unsafe { (*p).ensure_stream() },
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn r8_limbs(self) -> (u64, u64, u64) {
+        match self {
+            Self::Old(p) => unsafe { (*p).inner_mut().r8_limbs() },
+            Self::Tail(p) => unsafe { (*p).r8_limbs() },
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn h(self) -> (__m512i, __m512i, __m512i) {
+        match self {
+            Self::Old(p) => unsafe {
+                let q = (*p).inner_mut();
+                (q.h0, q.h1, q.h2)
+            },
+            Self::Tail(p) => unsafe { ((*p).h0, (*p).h1, (*p).h2) },
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn set_h(self, h0: __m512i, h1: __m512i, h2: __m512i) {
+        match self {
+            Self::Old(p) => unsafe {
+                let q = (*p).inner_mut();
+                q.h0 = h0;
+                q.h1 = h1;
+                q.h2 = h2;
+            },
+            Self::Tail(p) => unsafe {
+                (*p).h0 = h0;
+                (*p).h1 = h1;
+                (*p).h2 = h2;
+            },
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn end_absorb(self, rest: &[u8], aad_len: usize, msg_len: usize) {
+        match self {
+            Self::Old(p) => {
+                if !rest.is_empty() {
+                    unsafe { (*p).update_tail(rest) };
+                }
+            },
+            Self::Tail(p) => unsafe {
+                (*p).absorb_padded(rest);
+                (*p).absorb_lengths(aad_len, msg_len);
+            },
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn end_finalize(self, aad_len: usize, msg_len: usize, tag_out: &mut [u8; 16]) {
+        match self {
+            Self::Old(p) => unsafe { crate::aead::finish_tag(&mut *p, aad_len, msg_len, tag_out) },
+            Self::Tail(p) => unsafe { (*p).finalize_tag(tag_out) },
+        }
+    }
 }
 
 /// Fused 16-block zmm batches with a runtime MAC-round count (0..=8).
@@ -2605,11 +2801,11 @@ unsafe fn fused16_run<const RAW: bool>(
     mut off: usize,
     mut poly_off: usize,
     len: usize,
-    poly: &mut crate::poly1305::ifma::IfmaPoly,
+    poly: WidePoly,
 ) -> (usize, usize) {
     use crate::poly1305::ifma::{load8, mul_reduce};
-    poly.ensure_stream();
-    let (mut h0, mut h1, mut h2) = (poly.h0, poly.h1, poly.h2);
+    unsafe { poly.ensure_stream() };
+    let (mut h0, mut h1, mut h2) = poly.h();
     let (ra, rb, rc) = poly.r8_limbs();
     let (r0, r1, r2, s1, s2) = (
         _mm512_set1_epi64(ra as i64),
@@ -2866,9 +3062,7 @@ unsafe fn fused16_run<const RAW: bool>(
         ctr = _mm512_add_epi32(ctr, sixteen);
     }
     state.advance(advanced);
-    poly.h0 = h0;
-    poly.h1 = h1;
-    poly.h2 = h2;
+    unsafe { poly.set_h(h0, h1, h2) };
     (off, poly_off)
 }
 
@@ -2889,7 +3083,10 @@ unsafe fn direct_wide<const OPEN: bool>(
     len: usize,
     tag_out: &mut [u8; 16],
 ) {
-    use crate::poly1305::ifma::{IfmaPoly, load8, mul_reduce};
+    use crate::poly1305::{
+        ifma::{load8, mul_reduce},
+        ifma_tail::IfmaTailPoly,
+    };
     debug_assert!(len > 15 * BLOCK);
     debug_assert!(!OPEN || len <= DIRECT_WIDE_MAX);
 
@@ -2898,45 +3095,69 @@ unsafe fn direct_wide<const OPEN: bool>(
     let mut key32 = [0u8; 32];
     key32.copy_from_slice(&key64[..32]);
 
-    let mut poly_slot = core::mem::MaybeUninit::<crate::poly1305::Poly<IfmaPoly>>::uninit();
-    // SAFETY: callers reached this through the ifma entry points.
-    unsafe { crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad) };
-    let poly = unsafe { &mut *poly_slot.as_mut_ptr() };
-
-    // Absorb the AAD-shift window and pair/drain the cache so wide rounds
-    // start on an empty cache.
-    let m = poly.pending_blocks();
-    let s = (4 - m % 4) % 4 * 16;
-    if s > 0 {
-        unsafe { poly.update(core::slice::from_raw_parts(msg, s)) };
-    }
-    let mut poly_off = s;
-    match poly.pending_blocks() {
-        8 => unsafe { poly.absorb_blocks(&[]) },
-        4 => unsafe {
-            poly.absorb_blocks(core::slice::from_raw_parts(msg.add(poly_off), 64));
-            poly_off += 64;
-        },
-        _ => {},
-    }
+    let tail7 = wide_tail7(aad.len(), len);
+    let mut old_slot =
+        core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
+    let mut tail_slot = core::mem::MaybeUninit::<IfmaTailPoly>::uninit();
+    let mut poly_off;
+    let poly = if tail7 {
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe { IfmaTailPoly::new_at(tail_slot.as_mut_ptr(), &key32) };
+        crate::poly1305::clear_key(&mut key32);
+        let p = unsafe { &mut *tail_slot.as_mut_ptr() };
+        // Absorb the AAD-shift window and pair the cache so the woven rounds
+        // below start on a group boundary with an empty pending buffer.
+        unsafe { p.absorb_padded(aad) };
+        let m = p.pending_blocks();
+        let s = (4 - m % 4) % 4 * 16;
+        if s > 0 {
+            unsafe { p.absorb_aligned(core::slice::from_raw_parts(msg, s)) };
+        }
+        poly_off = s;
+        if p.pending_blocks() == 4 {
+            unsafe {
+                p.absorb_aligned(core::slice::from_raw_parts(msg.add(poly_off), BLOCK));
+            }
+            poly_off += BLOCK;
+        }
+        WidePoly::Tail(p)
+    } else {
+        // SAFETY: callers reached this through the ifma entry points.
+        unsafe { crate::aead::poly_with_aad_at(&mut old_slot, &mut key32, aad) };
+        let p = unsafe { &mut *old_slot.as_mut_ptr() };
+        let m = p.pending_blocks();
+        let s = (4 - m % 4) % 4 * 16;
+        if s > 0 {
+            unsafe { p.update(core::slice::from_raw_parts(msg, s)) };
+        }
+        poly_off = s;
+        match p.pending_blocks() {
+            8 => unsafe { p.absorb_blocks(&[]) },
+            4 => unsafe {
+                p.absorb_blocks(core::slice::from_raw_parts(msg.add(poly_off), BLOCK));
+                poly_off += BLOCK;
+            },
+            _ => {},
+        }
+        WidePoly::Old(p)
+    };
 
     let mut off = 15 * BLOCK;
     if len - off > 512 {
-        let (no, np) = unsafe {
-            fused16_run::<OPEN>(state, out_base, msg, off, poly_off, len, poly.inner_mut())
-        };
+        let (no, np) =
+            unsafe { fused16_run::<OPEN>(state, out_base, msg, off, poly_off, len, poly) };
         off = no;
         poly_off = np;
     }
 
     let (mut h0, mut h1, mut h2, r0, r1, r2, s1, s2) = {
-        let p = poly.inner_mut();
-        p.ensure_stream();
-        let (ra, rb, rc) = p.r8_limbs();
+        unsafe { poly.ensure_stream() };
+        let (ra, rb, rc) = poly.r8_limbs();
+        let (h0, h1, h2) = poly.h();
         (
-            p.h0,
-            p.h1,
-            p.h2,
+            h0,
+            h1,
+            h2,
             _mm512_set1_epi64(ra as i64),
             _mm512_set1_epi64(rb as i64),
             _mm512_set1_epi64(rc as i64),
@@ -3085,26 +3306,19 @@ unsafe fn direct_wide<const OPEN: bool>(
     let _ = pptr;
     let _ = off;
 
-    {
-        let p = poly.inner_mut();
-        p.h0 = h0;
-        p.h1 = h1;
-        p.h2 = h2;
-    }
-    if poly_off < len {
-        unsafe {
-            poly.update_tail(core::slice::from_raw_parts(
-                msg.add(poly_off),
-                len - poly_off,
-            ));
-        }
-    }
+    unsafe { poly.set_h(h0, h1, h2) };
+    let rest = if poly_off < len {
+        unsafe { core::slice::from_raw_parts(msg.add(poly_off), len - poly_off) }
+    } else {
+        &[]
+    };
+    unsafe { poly.end_absorb(rest, aad.len(), len) };
     if OPEN {
         // SAFETY: the caller's stack buffer holds `len` keystream bytes.
         let ks = unsafe { core::slice::from_raw_parts(out_base, len) };
         unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), ks) };
     }
-    unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
+    unsafe { poly.end_finalize(aad.len(), len, tag_out) };
 }
 
 /// Direct wide open entry: owns the keystream stack buffer for [`direct_wide`].

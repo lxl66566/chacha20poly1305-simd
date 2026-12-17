@@ -20,6 +20,8 @@ pub(crate) mod avx2;
 // AVX-512 IFMA (vpmadd52) Poly1305 for the avx512-ifma dispatch tier.
 #[cfg(backend_avx512)]
 pub(crate) mod ifma;
+#[cfg(backend_avx512)]
+pub(crate) mod ifma_tail;
 #[cfg(backend_neon)]
 pub(crate) mod neon;
 pub(crate) mod tiny;

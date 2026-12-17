@@ -85,12 +85,13 @@ impl Ops for Avx512IfmaOps {
     type Poly = crate::poly1305::ifma::IfmaPoly;
 
     const CHACHA_BATCH: usize = crate::chacha::avx512::BATCH_BLOCKS;
-    const DIRECT_OPEN_LARGE: bool = true;
     const DIRECT_OPEN_MAX: usize = crate::chacha::avx512::DIRECT_WIDE_MAX;
     const DIRECT_SEAL_MAX: usize = crate::chacha::avx512::DIRECT_SEAL_MAX;
     const FUSED_MEDIUM: bool = true;
     const FUSED_OPEN: bool = true;
+    const K1_PREFIX: bool = true;
     const TINY_SCALAR: bool = true;
+    const TINY_SCALAR_MAX: usize = crate::aead::SMALL_MAX;
 
     #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn seal_direct(state: &mut State, aad: &[u8], msg: &mut [u8], tag_out: &mut [u8; 16]) {
@@ -109,9 +110,9 @@ impl Ops for Avx512IfmaOps {
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
-    unsafe fn gen_key_ks15(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
+    unsafe fn gen_key_ks_prefix(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8]) {
         // SAFETY: callers reached this through the ifma entry points.
-        unsafe { crate::chacha::avx512::gen_key_ks15(state, key_out, ks) }
+        unsafe { crate::chacha::avx512::gen_key_ks_prefix(state, key_out, ks) }
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -580,6 +581,35 @@ mod tests {
             (20480, 80),
             (65536, 16),
             (65537, 0),
+            // Compact tiny-scalar MAC band boundaries (65..=192 B) and the
+            // 64-byte AAD gate.
+            (65, 0),
+            (65, 16),
+            (65, 64),
+            (65, 65),
+            (96, 64),
+            (96, 65),
+            (128, 16),
+            (129, 33),
+            (160, 48),
+            (191, 16),
+            (192, 0),
+            (192, 64),
+            (192, 65),
+            // 449..=576 B rounds5 quad band and the 577 B zmm switch.
+            (513, 16),
+            (575, 16),
+            (576, 1),
+            // Adaptive k1 prologue grid remainders and the 128 KiB seal
+            // direct band boundary.
+            (8672, 16),
+            (8704, 16),
+            (8768, 33),
+            (9215, 16),
+            (9217, 16),
+            (131072, 16),
+            (131073, 16),
+            (131073, 65),
         ] {
             let msg: Vec<u8> = (0..len).map(|i| (i * 37 + 3) as u8).collect();
             let aad: Vec<u8> = (0..aad_len).map(|i| (i * 41 + 1) as u8).collect();
