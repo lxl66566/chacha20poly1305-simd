@@ -80,6 +80,40 @@ impl Backend for Avx2Poly {
         self.advance(loaded);
     }
 
+    /// Bulk path: hold the streaming accumulator and `R^4` multiplier in
+    /// registers across all windows instead of reloading the state on every
+    /// 64-byte `absorb4` call.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    unsafe fn absorb_blocks(&mut self, blocks: &[u8]) {
+        debug_assert_eq!(blocks.len() % 64, 0);
+        debug_assert_eq!(self.num_cached % 4, 0);
+        if blocks.is_empty() {
+            // A full 8-block cache on an already-streaming state folds
+            // through two 4-lane rounds; `finalize_into` would otherwise
+            // drain it as four 2-lane pairs.
+            if self.num_cached == 8 && self.initialized.is_some() {
+                self.drain_cache();
+            }
+            return;
+        }
+        let mut blocks = blocks;
+        // First window of a fresh stream sets P directly, skipping the
+        // round through a zero accumulator.
+        if self.num_cached == 0 && self.initialized.is_none() {
+            let (first, rest) = blocks.split_at(64);
+            self.absorb4(first.try_into().unwrap());
+            blocks = rest;
+            if blocks.is_empty() {
+                return;
+            }
+        }
+        let mut stream = self.stream_begin();
+        for chunk in blocks.as_chunks::<64>().0 {
+            stream.absorb4(chunk);
+        }
+        self.stream_commit(stream);
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn pending_blocks(&self) -> usize {
         self.num_cached
@@ -150,7 +184,58 @@ impl Backend for Avx2Poly {
     }
 }
 
+/// Register-resident streaming state for the bulk loops: the four-lane
+/// accumulator and the `R^4` multiplier, loaded once per bulk call.
+#[derive(Clone, Copy)]
+pub(crate) struct StreamState {
+    p: Aligned4x130,
+    r4: PrecomputedMultiplier,
+}
+
+impl StreamState {
+    /// `P ← R⁴·P + blocks` for one 64-byte (4-block) window.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) unsafe fn absorb4(&mut self, blocks: &[u8; 64]) {
+        let loaded = Aligned4x130::from_bytes(blocks);
+        self.p = (&self.p * self.r4).reduce() + loaded;
+    }
+}
+
 impl Avx2Poly {
+    /// Fused-kernel support: load (or create) the streaming accumulator for
+    /// a 64-byte-aligned deferred cache. A zero accumulator makes the first
+    /// round a pure load, so no first-window special case is needed.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) unsafe fn stream_begin(&mut self) -> StreamState {
+        debug_assert_eq!(self.num_cached % 4, 0);
+        if self.num_cached != 0 {
+            self.drain_cache();
+        }
+        if self.initialized.is_none() {
+            let (m, r4) = SpacedMultiplier4x130::new(self.r1, self.r2);
+            self.initialized = Some(Initialized {
+                p: Aligned4x130 {
+                    v0: _mm256_setzero_si256(),
+                    v1: _mm256_setzero_si256(),
+                    v2: _mm256_setzero_si256(),
+                },
+                m,
+                r4,
+            });
+        }
+        let init = self.initialized.as_ref().unwrap();
+        StreamState {
+            p: init.p,
+            r4: init.r4,
+        }
+    }
+
+    /// Store the fused loop's accumulator back into the streaming state.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn stream_commit(&mut self, stream: StreamState) {
+        self.initialized.as_mut().unwrap().p = stream.p;
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
     unsafe fn advance(&mut self, blocks: Aligned4x130) {
         if let Some(inner) = &mut self.initialized {

@@ -9,7 +9,10 @@
 
 use core::arch::x86_64::*;
 
-use crate::chacha::{BLOCK, State};
+use crate::{
+    chacha::{BLOCK, State},
+    poly1305::avx2::{Avx2Poly, StreamState},
+};
 
 /// Blocks per bulk batch (4 quads × 2).
 pub(crate) const BATCH_BLOCKS: usize = 8;
@@ -157,6 +160,52 @@ unsafe fn rounds4(v: &[__m256i; 3], ctrs: &[__m256i; 4]) -> [[__m256i; 4]; 4] {
     ]
 }
 
+/// Three-quad (6-block) variant: the direct seal/open band needs 5..=6
+/// blocks (key + message + partial), where the 8-block batch would waste
+/// two blocks of rounds.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn rounds3(v: &[__m256i; 3], ctrs: &[__m256i; 3]) -> [[__m256i; 4]; 3] {
+    let m16 = rol16_mask();
+    let m8 = rol8_mask();
+    let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctrs[0]);
+    let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctrs[1]);
+    let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], ctrs[2]);
+    for _ in 0..10 {
+        qr!(a0, b0, c0, d0, m16, m8);
+        qr!(a1, b1, c1, d1, m16, m8);
+        qr!(a2, b2, c2, d2, m16, m8);
+        to_cols!(a0, b0, c0, d0);
+        to_cols!(a1, b1, c1, d1);
+        to_cols!(a2, b2, c2, d2);
+        qr!(a0, b0, c0, d0, m16, m8);
+        qr!(a1, b1, c1, d1, m16, m8);
+        qr!(a2, b2, c2, d2, m16, m8);
+        to_rows!(a0, b0, c0, d0);
+        to_rows!(a1, b1, c1, d1);
+        to_rows!(a2, b2, c2, d2);
+    }
+    [
+        [
+            _mm256_add_epi32(a0, v[0]),
+            _mm256_add_epi32(b0, v[1]),
+            _mm256_add_epi32(c0, v[2]),
+            _mm256_add_epi32(d0, ctrs[0]),
+        ],
+        [
+            _mm256_add_epi32(a1, v[0]),
+            _mm256_add_epi32(b1, v[1]),
+            _mm256_add_epi32(c1, v[2]),
+            _mm256_add_epi32(d1, ctrs[1]),
+        ],
+        [
+            _mm256_add_epi32(a2, v[0]),
+            _mm256_add_epi32(b2, v[1]),
+            _mm256_add_epi32(c2, v[2]),
+            _mm256_add_epi32(d2, ctrs[2]),
+        ],
+    ]
+}
+
 /// Single-quad (2-block) variant of [`rounds4`].
 #[cfg_attr(not(debug_assertions), inline(always))]
 unsafe fn rounds1(v: &[__m256i; 3], ctr: __m256i) -> [__m256i; 4] {
@@ -212,9 +261,9 @@ unsafe fn rounds2(v: &[__m256i; 3], ctrs: &[__m256i; 2]) -> [[__m256i; 4]; 2] {
 }
 
 #[cfg_attr(not(debug_assertions), inline(always))]
-unsafe fn emit_xor_quad(quad: &[__m256i; 4], mut buf: *mut u8) {
+unsafe fn emit_xor_quad_n(quad: &[__m256i; 4], mut buf: *mut u8, nblocks: usize) {
     let [a, b, c, d] = *quad;
-    for blk in 0..2 {
+    for blk in 0..nblocks {
         let lo = match blk {
             0 => _mm256_permute2f128_si256::<0x20>(a, b),
             _ => _mm256_permute2f128_si256::<0x31>(a, b),
@@ -229,6 +278,11 @@ unsafe fn emit_xor_quad(quad: &[__m256i; 4], mut buf: *mut u8) {
         _mm256_storeu_si256(buf.add(32).cast(), _mm256_xor_si256(pt_hi, hi));
         buf = buf.add(BLOCK);
     }
+}
+
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn emit_xor_quad(quad: &[__m256i; 4], buf: *mut u8) {
+    emit_xor_quad_n(quad, buf, 2);
 }
 
 /// Generate 8 keystream blocks and XOR them into `buf` (512 bytes).
@@ -249,6 +303,184 @@ pub(crate) unsafe fn xor_batch8(state: &mut State, buf: *mut u8) {
         emit_xor_quad(quad, p);
         p = p.add(2 * BLOCK);
     }
+}
+
+/// Fused 1..=4-block chunk: ChaCha double rounds with up to four 64-byte
+/// Poly1305 windows woven between them. Used by the sub-batch medium path
+/// only: a fused bulk loop (8-block or two 4-block halves) measured 5-6%
+/// slower at 1 MiB because ChaCha and Poly1305 state together overflow the
+/// 16 YMM registers and spill every double round. The keystream XOR is
+/// emitted after the MAC loads so the open path reads pristine ciphertext
+/// in overlapping windows.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn xor_quads_fused(
+    state: &mut State,
+    out: *mut u8,
+    nblocks: usize,
+    poly_ptr: *const u8,
+    rounds: usize,
+    stream: &mut StreamState,
+) {
+    debug_assert!((1..=4).contains(&nblocks) && rounds <= 4);
+    let v = rows(state);
+    let base = state.words[12];
+    let m16 = rol16_mask();
+    let m8 = rol8_mask();
+    let mut st = *stream;
+    if nblocks <= 2 {
+        let ctr = ctr_row(state, base, 0);
+        state.advance(nblocks as u32);
+        let (mut a, mut b, mut c, mut d) = (v[0], v[1], v[2], ctr);
+        for r in 0..10 {
+            qr!(a, b, c, d, m16, m8);
+            to_cols!(a, b, c, d);
+            qr!(a, b, c, d, m16, m8);
+            to_rows!(a, b, c, d);
+            if r % 2 == 0 && r / 2 < rounds {
+                let blk = &*poly_ptr.add((r / 2) * 64).cast::<[u8; 64]>();
+                st.absorb4(blk);
+            }
+        }
+        *stream = st;
+        let quad = [
+            _mm256_add_epi32(a, v[0]),
+            _mm256_add_epi32(b, v[1]),
+            _mm256_add_epi32(c, v[2]),
+            _mm256_add_epi32(d, ctr),
+        ];
+        emit_xor_quad_n(&quad, out, nblocks);
+    } else {
+        let ctrs = [ctr_row(state, base, 0), ctr_row(state, base, 1)];
+        state.advance(nblocks as u32);
+        let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctrs[0]);
+        let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctrs[1]);
+        for r in 0..10 {
+            qr!(a0, b0, c0, d0, m16, m8);
+            qr!(a1, b1, c1, d1, m16, m8);
+            to_cols!(a0, b0, c0, d0);
+            to_cols!(a1, b1, c1, d1);
+            qr!(a0, b0, c0, d0, m16, m8);
+            qr!(a1, b1, c1, d1, m16, m8);
+            to_rows!(a0, b0, c0, d0);
+            to_rows!(a1, b1, c1, d1);
+            if r % 2 == 0 && r / 2 < rounds {
+                let blk = &*poly_ptr.add((r / 2) * 64).cast::<[u8; 64]>();
+                st.absorb4(blk);
+            }
+        }
+        *stream = st;
+        let quads = [
+            [
+                _mm256_add_epi32(a0, v[0]),
+                _mm256_add_epi32(b0, v[1]),
+                _mm256_add_epi32(c0, v[2]),
+                _mm256_add_epi32(d0, ctrs[0]),
+            ],
+            [
+                _mm256_add_epi32(a1, v[0]),
+                _mm256_add_epi32(b1, v[1]),
+                _mm256_add_epi32(c1, v[2]),
+                _mm256_add_epi32(d1, ctrs[1]),
+            ],
+        ];
+        let mut p = out;
+        for (i, quad) in quads.iter().enumerate() {
+            let k = nblocks.saturating_sub(i * 2).min(2);
+            if k > 0 {
+                emit_xor_quad_n(quad, p, k);
+            }
+            p = p.add(2 * BLOCK);
+        }
+    }
+}
+
+/// Fused medium seal: whole blocks of `[off, len)` with up to four 64-byte
+/// Poly1305 windows woven per chunk, reading already-written ciphertext at
+/// `poly_off`. Leaves the sub-block tail and any unabsorbed whole-block lag
+/// to the engine's generic tail.
+///
+/// Caller contract: `off` is block-aligned, `poly_off <= off`, the deferred
+/// cache is a multiple of 4 blocks, and the MAC stream sits at a 64-byte
+/// boundary at `poly_off`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn seal_medium(
+    state: &mut State,
+    msg: *mut u8,
+    mut off: usize,
+    mut poly_off: usize,
+    len: usize,
+    poly: &mut Avx2Poly,
+) -> (usize, usize) {
+    let whole_end = len & !(BLOCK - 1);
+    if off >= whole_end {
+        return (off, poly_off);
+    }
+    let mut stream = poly.stream_begin();
+    while off < whole_end {
+        let nb = ((whole_end - off) / BLOCK).min(4);
+        let avail = (off - poly_off) / BLOCK;
+        let rounds = avail.min(4);
+        xor_quads_fused(
+            state,
+            msg.add(off),
+            nb,
+            msg.add(poly_off).cast_const(),
+            rounds,
+            &mut stream,
+        );
+        off += nb * BLOCK;
+        poly_off += rounds * BLOCK;
+    }
+    poly.stream_commit(stream);
+    (off, poly_off)
+}
+
+/// Fused medium open: the MAC leads the xor cursor, so each chunk's woven
+/// windows load pristine ciphertext before the chunk's stores. A chunk is
+/// shortened when the remaining pristine window would not cover all blocks
+/// it would overwrite; the sub-block remainder falls to the engine tail.
+///
+/// Caller contract: `off` is block-aligned, `poly_off >= off`, the deferred
+/// cache is a multiple of 4 blocks, and the MAC stream sits at a 64-byte
+/// boundary at `poly_off`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn open_medium(
+    state: &mut State,
+    msg: *mut u8,
+    mut off: usize,
+    mut poly_off: usize,
+    len: usize,
+    poly: &mut Avx2Poly,
+) -> (usize, usize) {
+    let whole_end = len & !(BLOCK - 1);
+    if off >= whole_end {
+        return (off, poly_off);
+    }
+    let mut stream = poly.stream_begin();
+    while off < whole_end {
+        let mut nb = ((whole_end - off) / BLOCK).min(4);
+        let full = (len - poly_off) / BLOCK;
+        let rounds = full.min(nb);
+        let lead = poly_off - off;
+        if lead + rounds * BLOCK < nb * BLOCK {
+            nb = (lead + rounds * BLOCK) / BLOCK;
+        }
+        if nb == 0 {
+            break;
+        }
+        xor_quads_fused(
+            state,
+            msg.add(off),
+            nb,
+            msg.add(poly_off).cast_const(),
+            rounds,
+            &mut stream,
+        );
+        off += nb * BLOCK;
+        poly_off += rounds * BLOCK;
+    }
+    poly.stream_commit(stream);
+    (off, poly_off)
 }
 
 /// Four-block (256-byte) batch — 2 interleaved quads in one kernel call.
@@ -308,6 +540,23 @@ pub(crate) unsafe fn gen_key_xor2(state: &mut State, key_out: &mut [u8; 32], b1:
     );
 }
 
+/// Tiny-path prologue: block 0 yields the one-time key, block 1's raw
+/// keystream is stored to `ks` (write-only).
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn gen_key_ks(state: &mut State, key_out: &mut [u8; 32], ks: &mut [u8; BLOCK]) {
+    let v = rows(state);
+    let c = ctr_row(state, state.words[12], 0);
+    state.advance(2);
+    let [a, b, cc, d] = rounds1(&v, c);
+    _mm256_storeu_si256(
+        key_out.as_mut_ptr().cast(),
+        _mm256_permute2f128_si256::<0x20>(a, b),
+    );
+    let p = ks.as_mut_ptr().cast::<__m256i>();
+    _mm256_storeu_si256(p, _mm256_permute2f128_si256::<0x31>(a, b));
+    _mm256_storeu_si256(p.add(1), _mm256_permute2f128_si256::<0x31>(cc, d));
+}
+
 /// Small-message fused op (the OpenSSL `chacha20_poly1305_tls_cipher`
 /// shape): ONE kernel call computes block 0 (first 32 bytes = the Poly1305
 /// one-time key → `key_out`) and the RAW keystream blocks covering a
@@ -365,6 +614,184 @@ pub(crate) unsafe fn gen_ks_small(state: &mut State, key_out: &mut [u8; 32], ks:
             _mm256_storeu_si256(p.add(5), _mm256_permute2f128_si256::<0x31>(c1, d1));
         }
     }
+}
+
+/// Store or XOR one block from a finalized quad. `RAW` stores raw
+/// keystream (open: caller's scratch has room for whole blocks, so partial
+/// tails still store all 64 bytes); otherwise XORs `k` bytes in place.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn direct_emit_lane<const RAW: bool>(
+    quad: &[__m256i; 4],
+    lane: usize,
+    dst: *mut u8,
+    k: usize,
+) {
+    let [a, b, c, d] = *quad;
+    let (lo, hi) = if lane == 0 {
+        (
+            _mm256_permute2f128_si256::<0x20>(a, b),
+            _mm256_permute2f128_si256::<0x20>(c, d),
+        )
+    } else {
+        (
+            _mm256_permute2f128_si256::<0x31>(a, b),
+            _mm256_permute2f128_si256::<0x31>(c, d),
+        )
+    };
+    if RAW {
+        _mm256_storeu_si256(dst.cast(), lo);
+        _mm256_storeu_si256(dst.add(32).cast(), hi);
+    } else if k == BLOCK {
+        let p = dst.cast::<__m256i>();
+        _mm256_storeu_si256(p, _mm256_xor_si256(_mm256_loadu_si256(p), lo));
+        _mm256_storeu_si256(p.add(1), _mm256_xor_si256(_mm256_loadu_si256(p.add(1)), hi));
+    } else {
+        let mut ks = [0u8; BLOCK];
+        _mm256_storeu_si256(ks.as_mut_ptr().cast(), lo);
+        _mm256_storeu_si256(ks.as_mut_ptr().add(32).cast(), hi);
+        crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(dst, k), &ks[..k]);
+    }
+}
+
+/// Emit one batch of finalized quads covering ChaCha state blocks
+/// `sb0 .. sb0 + 2 * quads.len()`. Block 0 yields the one-time key in
+/// `key_out`; block `b >= 1` maps to message bytes `[(b - 1) * BLOCK, ...)`.
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn direct_emit_batch<const RAW: bool, const N: usize>(
+    quads: &[[__m256i; 4]; N],
+    sb0: usize,
+    out: *mut u8,
+    len: usize,
+    key_out: &mut [u8; 32],
+) {
+    if sb0 == 0 {
+        let [a, b, ..] = quads[0];
+        _mm256_storeu_si256(
+            key_out.as_mut_ptr().cast(),
+            _mm256_permute2f128_si256::<0x20>(a, b),
+        );
+    }
+    for (qi, quad) in quads.iter().enumerate() {
+        for lane in 0..2 {
+            let b = sb0 + 2 * qi + lane;
+            if b > 0 {
+                let off = (b - 1) * BLOCK;
+                if off < len {
+                    let k = (len - off).min(BLOCK);
+                    direct_emit_lane::<RAW>(quad, lane, out.add(off), k);
+                }
+            }
+        }
+    }
+}
+
+/// Whole-message direct cipher for 193..=1024-byte messages: block 0 yields
+/// the Poly1305 one-time key and blocks 1.. cover the message. `RAW` stores
+/// raw keystream into `out` (capacity `ceil(len / BLOCK) * BLOCK`) for the
+/// open path; otherwise XORs in place. Advances the counter by the blocks
+/// consumed.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn direct_cipher<const RAW: bool>(
+    state: &mut State,
+    out: *mut u8,
+    len: usize,
+    key_out: &mut [u8; 32],
+) {
+    debug_assert!(len > crate::aead::SMALL_MAX && len <= 16 * BLOCK);
+    let total = len.div_ceil(BLOCK);
+    let base = state.words[12];
+    state.words[12] = base + 1 + total as u32;
+    let v = rows(state);
+    let ctrs1 = |k: usize| ctr_row(state, base, k);
+    if total <= 5 {
+        let vs = rounds3(&v, &[ctrs1(0), ctrs1(1), ctrs1(2)]);
+        direct_emit_batch::<RAW, _>(&vs, 0, out, len, key_out);
+    } else if total <= 7 {
+        let vs = rounds4(&v, &[ctrs1(0), ctrs1(1), ctrs1(2), ctrs1(3)]);
+        direct_emit_batch::<RAW, _>(&vs, 0, out, len, key_out);
+    } else {
+        // Blocks 0..7: key + message blocks 1..7 (bytes 0..448).
+        let vs0 = rounds4(&v, &[ctrs1(0), ctrs1(1), ctrs1(2), ctrs1(3)]);
+        direct_emit_batch::<RAW, _>(&vs0, 0, out, len, key_out);
+        let base8 = base + 8;
+        let ctr8 = |k: usize| ctr_row(state, base8, k);
+        let rem = total - 7;
+        if rem <= 2 {
+            let vs = [rounds1(&v, ctr8(0))];
+            direct_emit_batch::<RAW, _>(&vs, 8, out, len, key_out);
+        } else if rem <= 4 {
+            let vs = rounds2(&v, &[ctr8(0), ctr8(1)]);
+            direct_emit_batch::<RAW, _>(&vs, 8, out, len, key_out);
+        } else if rem <= 6 {
+            let vs = rounds3(&v, &[ctr8(0), ctr8(1), ctr8(2)]);
+            direct_emit_batch::<RAW, _>(&vs, 8, out, len, key_out);
+        } else if rem <= 8 {
+            let vs = rounds4(&v, &[ctr8(0), ctr8(1), ctr8(2), ctr8(3)]);
+            direct_emit_batch::<RAW, _>(&vs, 8, out, len, key_out);
+        } else {
+            let vs1 = rounds4(&v, &[ctr8(0), ctr8(1), ctr8(2), ctr8(3)]);
+            direct_emit_batch::<RAW, _>(&vs1, 8, out, len, key_out);
+            let vs2 = [rounds1(&v, ctr_row(state, base + 16, 0))];
+            direct_emit_batch::<RAW, _>(&vs2, 16, out, len, key_out);
+        }
+    }
+}
+
+/// Whole-message direct seal for 193..=1024-byte messages: one cipher pass
+/// derives the key and encrypts, then the MAC sweeps the ciphertext once.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn seal_direct(
+    state: &mut State,
+    aad: &[u8],
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    debug_assert!(len > crate::aead::SMALL_MAX && len <= 16 * BLOCK);
+    let mut key32 = [0u8; 32];
+    direct_cipher::<false>(state, msg, len, &mut key32);
+    let mut poly_slot = core::mem::MaybeUninit::<crate::poly1305::Poly<Avx2Poly>>::uninit();
+    crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad);
+    let poly = &mut *poly_slot.as_mut_ptr();
+    let data = core::slice::from_raw_parts(msg, len);
+    let m = poly.pending_blocks();
+    let s = (4 - m % 4) % 4 * 16;
+    if s > 0 {
+        poly.update(&data[..s]);
+    }
+    poly.update_tail(&data[s..]);
+    crate::aead::finish_tag(poly, aad.len(), len, tag_out);
+}
+
+/// Whole-message direct open for 193..=1024-byte messages: raw keystream is
+/// staged in a stack buffer, the MAC reads the pristine ciphertext, then
+/// the xor lands last.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub(crate) unsafe fn open_direct(
+    state: &mut State,
+    aad: &[u8],
+    msg: *mut u8,
+    len: usize,
+    tag_out: &mut [u8; 16],
+) {
+    debug_assert!(len > crate::aead::SMALL_MAX && len <= 16 * BLOCK);
+    let mut ks = core::mem::MaybeUninit::<[u8; 16 * BLOCK]>::uninit();
+    let ks_ptr = ks.as_mut_ptr().cast::<u8>();
+    let mut key32 = [0u8; 32];
+    direct_cipher::<true>(state, ks_ptr, len, &mut key32);
+    let mut poly_slot = core::mem::MaybeUninit::<crate::poly1305::Poly<Avx2Poly>>::uninit();
+    crate::aead::poly_with_aad_at(&mut poly_slot, &mut key32, aad);
+    let poly = &mut *poly_slot.as_mut_ptr();
+    let data = core::slice::from_raw_parts(msg, len);
+    let m = poly.pending_blocks();
+    let s = (4 - m % 4) % 4 * 16;
+    if s > 0 {
+        poly.update(&data[..s]);
+    }
+    poly.update_tail(&data[s..]);
+    let ks = core::slice::from_raw_parts(ks_ptr, len);
+    crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), ks);
+    crate::aead::finish_tag(poly, aad.len(), len, tag_out);
 }
 
 /// Generate exactly one keystream block (no XOR, no advance). Test
