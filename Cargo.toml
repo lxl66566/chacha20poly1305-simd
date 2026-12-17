@@ -1,11 +1,10 @@
 [package]
 name         = "chacha20poly1305-simd"
-version      = "0.3.2"
+version      = "0.3.3"
 edition      = "2024"
 rust-version = "1.89"
 description  = "Fast (X)ChaCha20-Poly1305 AEAD with hand-written AVX-512/AVX2/NEON kernels in pure Rust"
 readme       = "README.md"
-homepage     = "https://github.com/lxl66566/chacha20poly1305-simd"
 repository   = "https://github.com/lxl66566/chacha20poly1305-simd"
 license      = "MIT OR Apache-2.0"
 keywords     = ["aead", "chacha20", "encryption", "poly1305", "simd"]
@@ -38,16 +37,16 @@ name    = "aead"
 aead      = { version = "0.6", default-features = false, optional = true }
 bytes     = { version = "1", default-features = false, optional = true }
 getrandom = { version = "0.4", default-features = false, optional = true }
-hotpath   = { version = "0.24", optional = true }
-zeroize   = { version = "1.8", default-features = false, optional = true }
+hotpath   = { version = "0.34", optional = true }
+zeroize   = { version = "1.9", default-features = false, optional = true }
 
 [dev-dependencies]
 # AWS-LC (BoringSSL fork), another bench reference (runtime auto-dispatch).
-awslc      = { package = "aws-lc-rs", version = "1.18" }
+awslc      = { package = "aws-lc-rs", version = "1.20" }
 blobby     = { version = "0.4", features = ["alloc"] }
-tourbillon = "0.4"
 # RustCrypto upstream implementation, used as benchmark & differential-test reference.
 rustcrypto = { package = "chacha20poly1305", version = "0.11" }
+tourbillon = "0.4"
 
 [features]
 default   = ["alloc", "avx512", "std"]

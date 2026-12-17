@@ -15,10 +15,12 @@ use chacha20poly1305_simd::{ChaCha20Poly1305, Key, Nonce, Tag};
 
 let key = [0x42u8; 32];
 let nonce = [7u8; 12];
-let cipher = ChaCha20Poly1305::new(&key);
+let cipher = ChaCha20Poly1305::new(key);
 
 let mut buffer = *b"hello world";
-let tag: Tag = cipher.encrypt_in_place_detached(&nonce, b"aad", &mut buffer);
+let tag: Tag = cipher
+    .encrypt_in_place_detached(&nonce, b"aad", &mut buffer)
+    .unwrap();
 assert_ne!(&buffer, b"hello world");
 
 cipher
@@ -32,17 +34,22 @@ Allocating variants append / verify a 16-byte tag at the end of the ciphertext, 
 ```rust
 use chacha20poly1305_simd::{Payload, XChaCha20Poly1305, XNonce};
 
-let cipher = XChaCha20Poly1305::new(&[1u8; 32]);
+let cipher = XChaCha20Poly1305::new([1u8; 32]);
 let nonce = [2u8; 24];
-let ct = cipher.encrypt(&nonce, b"secret payload").unwrap();
+let ct = cipher.encrypt(&nonce, b"secret payload".as_ref()).unwrap();
 assert_eq!(ct.len(), b"secret payload".len() + 16);
-assert_eq!(cipher.decrypt(&nonce, &ct).unwrap(), b"secret payload");
+assert_eq!(
+    cipher.decrypt(&nonce, ct.as_slice()).unwrap(),
+    b"secret payload"
+);
 
 let ct = cipher
     .encrypt(&nonce, Payload { msg: b"secret payload", aad: b"header" })
     .unwrap();
 assert_eq!(
-    cipher.decrypt(&nonce, Payload { msg: &ct, aad: b"header" }).unwrap(),
+    cipher
+        .decrypt(&nonce, Payload { msg: &ct, aad: b"header" })
+        .unwrap(),
     b"secret payload"
 );
 ```
@@ -52,7 +59,7 @@ Keys and nonces can be generated from the OS CSPRNG with the (optional) `getrand
 ```rust
 use chacha20poly1305_simd::{ChaCha20Poly1305, Generate, Key, Nonce};
 
-let cipher = ChaCha20Poly1305::new(&Key::generate());
+let cipher = ChaCha20Poly1305::new(Key::generate());
 let nonce = Nonce::generate();
 ```
 
@@ -89,7 +96,7 @@ RUSTFLAGS='--cfg chacha20poly1305_backend="avx2" -Ctarget-feature=+avx2' cargo b
 
 > Test environment: AMD Ryzen 9 7950X (Zen 4) · Linux · rustc 1.102-nightly  
 > Workload: AEAD **seal** (`encrypt_in_place_detached`, 16-byte AAD, in-place), throughput = msg / wall time.  
-> Contenders: RustCrypto `chacha20poly1305` 0.11 (`cargo bench --bench aead`, same ISA tier), aws-lc-rs 1.18 (AWS-LC, runtime auto-dispatch) and OpenSSL 4.1.0-dev (static build, `EVP_chacha20_poly1305`, runtime auto-dispatch — on this CPU: AVX-512 ChaCha + AVX-512 IFMA Poly1305; bench driver: [`perf/openssl_bench.c`](perf/openssl_bench.c)).
+> Contenders: RustCrypto `chacha20poly1305` 0.11 (`cargo bench --bench aead`, same ISA tier), aws-lc-rs 1.20 (AWS-LC, runtime auto-dispatch) and OpenSSL 4.1.0-dev (static build, `EVP_chacha20_poly1305`, runtime auto-dispatch — on this CPU: AVX-512 ChaCha + AVX-512 IFMA Poly1305; bench driver: [`perf/openssl_bench.c`](perf/openssl_bench.c)).
 
 ![Throughput vs message size](perf/chart-throughput.svg)
 
@@ -99,9 +106,9 @@ Speedup:
 
 |                     | vs RustCrypto (same ISA tier) | vs OpenSSL 4.1-dev (auto) | vs aws-lc-rs (auto) |
 | ------------------- | ----------------------------- | ------------------------- | ------------------- |
-| tiny (16–256 B)     | 1.02–2.49×                    | 2.5–4.2×                  | 0.95–1.2×           |
-| mid (512 B – 1 KiB) | 1.03–1.90×                    | 1.6–2.5×                  | 1.15–1.24×          |
-| large (≥ 4 KiB)     | 1.00–1.94×                    | 1.08–1.24×                | 1.36–1.55×          |
+| tiny (16–256 B)     | 1.02–2.50×                    | 2.5–4.2×                  | 0.94–1.18×          |
+| mid (512 B – 1 KiB) | 1.03–1.86×                    | 1.6–2.5×                  | 1.15–1.23×          |
+| large (≥ 4 KiB)     | 1.02–1.94×                    | 1.10–1.25×                | 1.35–1.54×          |
 
 ## Verification
 

@@ -28,8 +28,8 @@ fn main() {
     let nonce = [0x42u8; 12];
     let xnonce = [0x42u8; 24];
     let aad = [0xaau8; 16];
-    let cipher = ChaCha20Poly1305::new(&key);
-    let xcipher = XChaCha20Poly1305::new(&key);
+    let cipher = ChaCha20Poly1305::new(key);
+    let xcipher = XChaCha20Poly1305::new(key);
 
     // Small-message path (1 KiB): per-call fixed overhead dominates.
     let mut small = vec![0u8; 1024];

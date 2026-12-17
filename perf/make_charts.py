@@ -221,7 +221,7 @@ def chart_throughput():
     ]
     for t in TIERS:
         entries.append((f"RustCrypto · {TIER_LABEL[t]}", COLOR[t], "6 4"))
-    entries.append(("aws-lc-rs 1.18 · auto", AWSLC_COLOR, "4 2"))
+    entries.append(("aws-lc-rs 1.20 · auto", AWSLC_COLOR, "4 2"))
     entries.append(("OpenSSL · auto (AVX-512/IFMA)", OSSL_COLOR, "10 4 2 4"))
     bottom_legend(
         p,
