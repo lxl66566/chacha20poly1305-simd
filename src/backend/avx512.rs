@@ -610,6 +610,39 @@ mod tests {
             (131072, 16),
             (131073, 16),
             (131073, 65),
+            // Six-quad direct band (577..=704): quad/zmm switch and
+            // partial-block cases.
+            (577, 1),
+            (577, 17),
+            (640, 16),
+            (641, 0),
+            (641, 16),
+            (672, 33),
+            (704, 0),
+            (704, 16),
+            (704, 63),
+            (705, 0),
+            (705, 16),
+            (736, 1),
+            (767, 16),
+            // Compact tiny-scalar direct band (193..=256) and its AAD gate.
+            (194, 0),
+            (224, 64),
+            (256, 64),
+            (256, 65),
+            (257, 0),
+            (257, 16),
+            (320, 64),
+            (320, 65),
+            // Wide-tail 5/6-block remainders in direct_wide with full groups
+            // built and AAD-shift cache alignment variants.
+            (1153, 16),
+            (1153, 33),
+            (1216, 16),
+            (1217, 16),
+            (1217, 48),
+            (1280, 16),
+            (1281, 16),
         ] {
             let msg: Vec<u8> = (0..len).map(|i| (i * 37 + 3) as u8).collect();
             let aad: Vec<u8> = (0..aad_len).map(|i| (i * 41 + 1) as u8).collect();

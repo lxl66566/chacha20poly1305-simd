@@ -21,7 +21,7 @@ const HIBIT: u64 = 1 << 40;
 
 /// Leftover block count from which a wide tail round beats the serial
 /// scalar chain.
-const TAIL_WIDE_MIN: usize = 7;
+pub(crate) const TAIL_WIDE_MIN: usize = 5;
 
 /// Block position within an 8-block group held by zmm lane `l` after the
 /// `vpunpck{l,h}qdq` transpose of the two 64-byte halves.
@@ -341,7 +341,7 @@ impl IfmaTailPoly {
             finalize_limbs(acc, self.pad, out);
             return;
         }
-        if r > 0 && !self.has_lanes {
+        if r > 0 && self.has_h && !self.has_lanes {
             self.build_lanes();
         }
         let mut acc = unsafe { self.collapse() };

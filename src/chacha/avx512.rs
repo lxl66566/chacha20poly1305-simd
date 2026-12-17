@@ -282,6 +282,82 @@ unsafe fn rounds5(v: &[__m256i; 3], ctrs: &[__m256i; 5]) -> [[__m256i; 4]; 5] {
     ]
 }
 
+/// Six-quad (12-block) variant of [`rounds4`] — covers 577..=704-byte
+/// direct messages (key + 10..=11 message blocks).
+#[cfg_attr(not(debug_assertions), inline(always))]
+unsafe fn rounds6(v: &[__m256i; 3], ctrs: &[__m256i; 6]) -> [[__m256i; 4]; 6] {
+    let (mut a0, mut b0, mut c0, mut d0) = (v[0], v[1], v[2], ctrs[0]);
+    let (mut a1, mut b1, mut c1, mut d1) = (v[0], v[1], v[2], ctrs[1]);
+    let (mut a2, mut b2, mut c2, mut d2) = (v[0], v[1], v[2], ctrs[2]);
+    let (mut a3, mut b3, mut c3, mut d3) = (v[0], v[1], v[2], ctrs[3]);
+    let (mut a4, mut b4, mut c4, mut d4) = (v[0], v[1], v[2], ctrs[4]);
+    let (mut a5, mut b5, mut c5, mut d5) = (v[0], v[1], v[2], ctrs[5]);
+    for _ in 0..10 {
+        qr!(a0, b0, c0, d0);
+        qr!(a1, b1, c1, d1);
+        qr!(a2, b2, c2, d2);
+        qr!(a3, b3, c3, d3);
+        qr!(a4, b4, c4, d4);
+        qr!(a5, b5, c5, d5);
+        to_cols!(a0, b0, c0, d0);
+        to_cols!(a1, b1, c1, d1);
+        to_cols!(a2, b2, c2, d2);
+        to_cols!(a3, b3, c3, d3);
+        to_cols!(a4, b4, c4, d4);
+        to_cols!(a5, b5, c5, d5);
+        qr!(a0, b0, c0, d0);
+        qr!(a1, b1, c1, d1);
+        qr!(a2, b2, c2, d2);
+        qr!(a3, b3, c3, d3);
+        qr!(a4, b4, c4, d4);
+        qr!(a5, b5, c5, d5);
+        to_rows!(a0, b0, c0, d0);
+        to_rows!(a1, b1, c1, d1);
+        to_rows!(a2, b2, c2, d2);
+        to_rows!(a3, b3, c3, d3);
+        to_rows!(a4, b4, c4, d4);
+        to_rows!(a5, b5, c5, d5);
+    }
+    [
+        [
+            _mm256_add_epi32(a0, v[0]),
+            _mm256_add_epi32(b0, v[1]),
+            _mm256_add_epi32(c0, v[2]),
+            _mm256_add_epi32(d0, ctrs[0]),
+        ],
+        [
+            _mm256_add_epi32(a1, v[0]),
+            _mm256_add_epi32(b1, v[1]),
+            _mm256_add_epi32(c1, v[2]),
+            _mm256_add_epi32(d1, ctrs[1]),
+        ],
+        [
+            _mm256_add_epi32(a2, v[0]),
+            _mm256_add_epi32(b2, v[1]),
+            _mm256_add_epi32(c2, v[2]),
+            _mm256_add_epi32(d2, ctrs[2]),
+        ],
+        [
+            _mm256_add_epi32(a3, v[0]),
+            _mm256_add_epi32(b3, v[1]),
+            _mm256_add_epi32(c3, v[2]),
+            _mm256_add_epi32(d3, ctrs[3]),
+        ],
+        [
+            _mm256_add_epi32(a4, v[0]),
+            _mm256_add_epi32(b4, v[1]),
+            _mm256_add_epi32(c4, v[2]),
+            _mm256_add_epi32(d4, ctrs[4]),
+        ],
+        [
+            _mm256_add_epi32(a5, v[0]),
+            _mm256_add_epi32(b5, v[1]),
+            _mm256_add_epi32(c5, v[2]),
+            _mm256_add_epi32(d5, ctrs[5]),
+        ],
+    ]
+}
+
 /// Two-quad (4-block) variant of [`rounds4`] — the OpenSSL 4x ladder tier
 /// for 256..511-byte tails.
 #[cfg_attr(not(debug_assertions), inline(always))]
@@ -2485,12 +2561,13 @@ unsafe fn direct_cipher<const RAW: bool>(
     let nfull = len / BLOCK; // 4..=15 whole message blocks
     let k = len % BLOCK;
 
-    if len <= 9 * BLOCK {
-        // Quad batch: blocks 0..10 (key + up to 9 message blocks). ≤ 320 B
-        // needs ≤ 6 blocks (`rounds3`), 321..=448 B ≤ 8 (`rounds4`), and
-        // 449..=576 B ≤ 10 (`rounds5`). Emit per quad with a compile-time
-        // state-block index so the finalized rows store straight from
-        // registers instead of spilling the whole quad array.
+    if len <= 11 * BLOCK {
+        // Quad batch: blocks 0..12 (key + up to 11 message blocks). ≤ 320 B
+        // needs ≤ 6 blocks (`rounds3`), 321..=448 B ≤ 8 (`rounds4`),
+        // 449..=576 B ≤ 10 (`rounds5`), and 577..=704 B ≤ 12 (`rounds6`).
+        // Emit per quad with a compile-time state-block index so the
+        // finalized rows store straight from registers instead of spilling
+        // the whole quad array.
         let v = rows(state);
         let base = state.words[12];
         state.words[12] = 1 + nfull as u32 + u32::from(k > 0);
@@ -2553,7 +2630,7 @@ unsafe fn direct_cipher<const RAW: bool>(
             ];
             let vs = rounds4(&v, &ctrs);
             store_quads!(vs, 0 => 0, 1 => 2, 2 => 4, 3 => 6);
-        } else {
+        } else if len <= 9 * BLOCK {
             let ctrs = [
                 ctr_row(state, base, 0),
                 ctr_row(state, base, 1),
@@ -2563,6 +2640,17 @@ unsafe fn direct_cipher<const RAW: bool>(
             ];
             let vs = rounds5(&v, &ctrs);
             store_quads!(vs, 0 => 0, 1 => 2, 2 => 4, 3 => 6, 4 => 8);
+        } else {
+            let ctrs = [
+                ctr_row(state, base, 0),
+                ctr_row(state, base, 1),
+                ctr_row(state, base, 2),
+                ctr_row(state, base, 3),
+                ctr_row(state, base, 4),
+                ctr_row(state, base, 5),
+            ];
+            let vs = rounds6(&v, &ctrs);
+            store_quads!(vs, 0 => 0, 1 => 2, 2 => 4, 3 => 6, 4 => 8, 5 => 10);
         }
     } else {
         let mut key64 = [0u8; 64];
@@ -2577,9 +2665,9 @@ unsafe fn direct_cipher<const RAW: bool>(
 /// 512-bit ops are double-pumped and quads beat zmm per block at small
 /// counts):
 ///
-/// - ≤ 576 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
-///   blocks) for ≤ 448 B, `rounds5` (10 blocks) above — block 0 yields the key, blocks 1..N (+
-///   masked partial) the message.
+/// - ≤ 704 B: one quad batch from counter 0 — `rounds3` (6 blocks) for ≤ 320 B, `rounds4` (8
+///   blocks) for ≤ 448 B, `rounds5` (10 blocks) for ≤ 576 B, `rounds6` (12 blocks) above — block 0
+///   yields the key, blocks 1..N (+ masked partial) the message.
 /// - ≤ 960 B: one word-major zmm batch (16 blocks) via [`seal_direct_k1`] — the wider batch
 ///   amortizes its shuffle-free rounds from ~11 blocks on.
 ///
@@ -2604,7 +2692,12 @@ pub(crate) unsafe fn seal_direct(
     }
     let mut key32 = [0u8; 32];
     unsafe { direct_cipher::<false>(state, msg, len, &mut key32) };
-    if wide_tail7(aad.len(), len) {
+    if aad.len() <= 64 && len <= 4 * BLOCK {
+        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
+        crate::poly1305::tiny::mac_padded(&mut key32, aad, ct, tag_out);
+        return;
+    }
+    if wide_tail(aad.len(), len) {
         let mut poly_slot =
             core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
         // SAFETY: callers reached this through the ifma entry points.
@@ -2664,7 +2757,13 @@ pub(crate) unsafe fn open_direct(
     // SAFETY: direct_cipher wrote the first `len` bytes of `ks`.
     let ks = unsafe { &*ks.as_ptr() };
 
-    if wide_tail7(aad.len(), len) {
+    if aad.len() <= 64 && len <= 4 * BLOCK {
+        let ct = unsafe { core::slice::from_raw_parts(msg, len) };
+        crate::poly1305::tiny::mac_padded(&mut key32, aad, ct, tag_out);
+        unsafe { crate::chacha::xor_bytes(core::slice::from_raw_parts_mut(msg, len), &ks[..len]) };
+        return;
+    }
+    if wide_tail(aad.len(), len) {
         let mut poly_slot =
             core::mem::MaybeUninit::<crate::poly1305::ifma_tail::IfmaTailPoly>::uninit();
         // SAFETY: callers reached this through the ifma entry points.
@@ -2698,11 +2797,15 @@ pub(crate) unsafe fn open_direct(
     unsafe { crate::aead::finish_tag(poly, aad.len(), len, tag_out) };
 }
 
-/// Whether the MAC stream (`AAD ‖ CT ‖ lengths`) leaves 7 whole blocks past
-/// its last 8-block group; only that remainder gains from the wide tail fold.
+/// Whether the MAC stream (`AAD ‖ CT ‖ lengths`) leaves a remainder past
+/// its last 8-block group that gains from the wide tail fold: 7-block
+/// remainders everywhere, and 5/6-block remainders once at least one full
+/// group has built the power table.
 #[cfg_attr(not(debug_assertions), inline(always))]
-fn wide_tail7(aad_len: usize, msg_len: usize) -> bool {
-    (aad_len.div_ceil(16) + msg_len.div_ceil(16) + 1) % 8 == 7
+fn wide_tail(aad_len: usize, msg_len: usize) -> bool {
+    let blocks = aad_len.div_ceil(16) + msg_len.div_ceil(16) + 1;
+    let r = blocks % 8;
+    r == 7 || (blocks >= 8 && r >= crate::poly1305::ifma_tail::TAIL_WIDE_MIN)
 }
 
 /// MAC stream state shared by the two direct_wide paths: the bulk
@@ -3095,7 +3198,7 @@ unsafe fn direct_wide<const OPEN: bool>(
     let mut key32 = [0u8; 32];
     key32.copy_from_slice(&key64[..32]);
 
-    let tail7 = wide_tail7(aad.len(), len);
+    let tail7 = wide_tail(aad.len(), len);
     let mut old_slot =
         core::mem::MaybeUninit::<crate::poly1305::Poly<crate::poly1305::ifma::IfmaPoly>>::uninit();
     let mut tail_slot = core::mem::MaybeUninit::<IfmaTailPoly>::uninit();
