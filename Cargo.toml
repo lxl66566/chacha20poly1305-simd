@@ -45,7 +45,7 @@ zeroize   = { version = "1.8", default-features = false, optional = true }
 # AWS-LC (BoringSSL fork), another bench reference (runtime auto-dispatch).
 awslc      = { package = "aws-lc-rs", version = "1.18" }
 blobby     = { version = "0.4", features = ["alloc"] }
-criterion  = "0.8"
+tourbillon = "0.4"
 # RustCrypto upstream implementation, used as benchmark & differential-test reference.
 rustcrypto = { package = "chacha20poly1305", version = "0.11" }
 

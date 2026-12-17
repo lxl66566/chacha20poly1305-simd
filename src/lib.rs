@@ -79,7 +79,7 @@
 //!     b"secret payload"
 //! );
 //! ```
-//! 
+//!
 //! Keys and nonces can be generated from the OS CSPRNG with the (optional)
 //! `getrandom` feature:
 #![cfg_attr(feature = "getrandom", doc = "```")]
@@ -90,7 +90,7 @@
 //! # let _ = cipher;
 //! # let _ = nonce;
 //! ```
-//! 
+//!
 //! On decryption failure the in-place buffer contents are unspecified
 //! (decryption is fused with authentication and proceeds before the tag is
 //! verified, as in BoringSSL).
