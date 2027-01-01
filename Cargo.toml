@@ -46,7 +46,7 @@ awslc      = { package = "aws-lc-rs", version = "1.20" }
 blobby     = { version = "0.4", features = ["alloc"] }
 # RustCrypto upstream implementation, used as benchmark & differential-test reference.
 rustcrypto = { package = "chacha20poly1305", version = "0.11" }
-tourbillon = "0.4"
+tourbillon = "0.5"
 
 [features]
 default   = ["alloc", "avx512", "std"]
